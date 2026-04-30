@@ -1,23 +1,17 @@
-import { StyleSheet, Text, View, ScrollView, TouchableOpacity } from "react-native";
+import { StyleSheet, Text, View, ScrollView, TouchableOpacity, ActivityIndicator } from "react-native";
 import { Stack } from "expo-router";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { FontAwesome5 } from '@expo/vector-icons';
 import Svg, { Path, Circle, Defs, LinearGradient, Stop, G, Text as SvgText } from "react-native-svg";
 import {
   User, Calendar, Activity, Menu, SquareCheck, FileText,
   Users, Mail, Bell, Clock
 } from "lucide-react-native";
-import { appointments as mockAppointments } from '@/mocks/medical-data';
 import { useUser } from "@/contexts/user-context";
+import type { Appointment, Patient } from "@/types/medical";
+import { apiFetch } from "@/services/api";
 
 const StethoscopeIcon = (props: any) => <FontAwesome5 name="stethoscope" {...props} />;
-
-// --- Mock Data ---
-const stats = [
-  { title: "Operations", value: "240", sub: "18% Higher Than Last Month", icon: StethoscopeIcon, color: "#3b82f6", bg: "#eff6ff" },
-  { title: "Appointments", value: "140", sub: "20% Higher Than Last Month", icon: Calendar, color: "#f59e0b", bg: "#fef3c7" },
-  { title: "Online Apps", value: "48", sub: "5% Higher Than Last Month", icon: Activity, color: "#10b981", bg: "#d1fae5" },
-];
 
 
 const financialData = {
@@ -75,17 +69,17 @@ interface DaySummary {
   details: string;
 }
 
-function MiniCalendar() {
+function MiniCalendar({ appointments }: { appointments: Appointment[] }) {
   const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
   const [selectedDay, setSelectedDay] = useState<DaySummary | null>(null);
   const { userId } = useUser();
 
   const days = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
-  const today = new Date('2026-01-23');
+  const today = new Date();
 
   const summaries = useMemo(() => {
     const data: Record<string, DaySummary> = {};
-    mockAppointments.filter(a => a.doctorId === userId).forEach(a => {
+    appointments.filter(a => a.doctorId === userId).forEach(a => {
       const d = a.date;
       if (!data[d]) {
         data[d] = { date: d, hasSurgery: false, hasClinic: false, count: 0, details: '' };
@@ -96,21 +90,25 @@ function MiniCalendar() {
       data[d].details = data[d].hasSurgery ? 'Surgery Scheduled' : 'Regular Clinic';
     });
     return data;
-  }, [userId]);
+  }, [userId, appointments]);
 
   const { daysInView, leadingEmpty } = useMemo(() => {
+    const ref = new Date();
     if (viewMode === 'monthly') {
-      const startOfMonth = new Date(2026, 0, 1);
-      const endOfMonth = new Date(2026, 1, 0);
+      const y = ref.getFullYear();
+      const m = ref.getMonth();
+      const startOfMonth = new Date(y, m, 1);
+      const endOfMonth = new Date(y, m + 1, 0);
       const leading = startOfMonth.getDay();
       const numDays = endOfMonth.getDate();
       return {
-        daysInView: Array.from({ length: numDays }, (_, i) => new Date(2026, 0, i + 1)),
+        daysInView: Array.from({ length: numDays }, (_, i) => new Date(y, m, i + 1)),
         leadingEmpty: Array(leading).fill(null)
       };
-    } else if (viewMode === 'weekly') {
-      const start = new Date(today);
-      start.setDate(today.getDate() - today.getDay());
+    }
+    if (viewMode === 'weekly') {
+      const start = new Date(ref);
+      start.setDate(ref.getDate() - ref.getDay());
       return {
         daysInView: Array.from({ length: 7 }, (_, i) => {
           const d = new Date(start);
@@ -119,17 +117,23 @@ function MiniCalendar() {
         }),
         leadingEmpty: []
       };
-    } else {
-      return { daysInView: [today], leadingEmpty: [] };
     }
+    return { daysInView: [ref], leadingEmpty: [] };
   }, [viewMode]);
+
+  const todayStr = today.toISOString().split('T')[0];
+  const nextTodaySlot = useMemo(() => {
+    return appointments
+      .filter((a) => a.doctorId === userId && a.date === todayStr)
+      .sort((a, b) => a.time.localeCompare(b.time))[0];
+  }, [appointments, userId, todayStr]);
 
   return (
     <View style={miniCalStyles.container}>
       {selectedDay && (
         <TouchableOpacity style={miniCalStyles.tooltip} activeOpacity={1} onPress={() => setSelectedDay(null)}>
           <View style={miniCalStyles.tooltipArrow} />
-          <Text style={miniCalStyles.tooltipTitle}>{selectedDay.hasSurgery ? '🏥 Surgery Day' : '👨‍⚕️ Clinic'}</Text>
+          <Text style={miniCalStyles.tooltipTitle}>{selectedDay.hasSurgery ? 'Surgery day' : 'Clinic day'}</Text>
           <Text style={miniCalStyles.tooltipBody}>{new Date(selectedDay.date).toLocaleDateString()}</Text>
           <Text style={miniCalStyles.tooltipBody}>{selectedDay.count} Appointments</Text>
         </TouchableOpacity>
@@ -150,7 +154,13 @@ function MiniCalendar() {
           ))}
         </View>
         <View style={{ alignItems: 'flex-end' }}>
-          <Text style={miniCalStyles.monthText}>{viewMode === 'monthly' ? 'Jan 2026' : 'Jan 20-26'}</Text>
+          <Text style={miniCalStyles.monthText}>
+            {viewMode === 'monthly'
+              ? today.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+              : viewMode === 'weekly' && daysInView.length === 7
+                ? `${daysInView[0].toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${daysInView[6].toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
+                : today.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
+          </Text>
           {viewMode !== 'daily' && (
             <View style={miniCalStyles.inlineLegend}>
               <View style={miniCalStyles.legendItem}><View style={[miniCalStyles.dotSmall, { backgroundColor: '#ef4444' }]} /><Text style={miniCalStyles.legendText}>Surg</Text></View>
@@ -197,11 +207,15 @@ function MiniCalendar() {
         ) : (
           <View style={miniCalStyles.dailyView}>
             <View style={miniCalStyles.dailyPulse}>
-              <View style={[miniCalStyles.pulseDot, { backgroundColor: summaries['2026-01-23']?.hasSurgery ? '#ef4444' : '#10b981' }]} />
-              <Text style={miniCalStyles.dailyText}>Today: {summaries['2026-01-23']?.count || 0} Slots</Text>
+              <View style={[miniCalStyles.pulseDot, { backgroundColor: summaries[todayStr]?.hasSurgery ? '#ef4444' : '#10b981' }]} />
+              <Text style={miniCalStyles.dailyText}>Today: {summaries[todayStr]?.count || 0} slots</Text>
             </View>
             <View style={miniCalStyles.dailyMeta}>
-              <Text style={miniCalStyles.dailySub}>Next: Jana Smith @ 09:00</Text>
+              <Text style={miniCalStyles.dailySub}>
+                {nextTodaySlot
+                  ? `Next: ${nextTodaySlot.patientName} @ ${nextTodaySlot.time}`
+                  : 'No appointments today'}
+              </Text>
             </View>
           </View>
         )}
@@ -259,21 +273,96 @@ const miniCalStyles = StyleSheet.create({
 
 export default function DashboardScreen() {
   const { userId } = useUser();
+  const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [patients, setPatients] = useState<Patient[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const todayDate = '2026-01-23';
+  const todayDate = new Date().toISOString().split('T')[0];
 
-  const todayAppointments = mockAppointments.filter(
-    a => a.date === todayDate && a.doctorId === userId
-  );
+  useEffect(() => {
+    let mounted = true;
+    setLoading(true);
+    Promise.all([apiFetch<Appointment[]>('/appointments/'), apiFetch<Patient[]>('/patients/')])
+      .then(([ap, pat]) => {
+        if (mounted) {
+          setAppointments(ap);
+          setPatients(pat);
+          setLoadError(null);
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        if (mounted) setLoadError(e instanceof Error ? e.message : 'Failed to load dashboard data');
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const statCards = useMemo(() => {
+    const mineA = appointments.filter((a) => a.doctorId === userId);
+    const mineP = patients.filter((p) => p.assignedDoctorId === userId);
+    const surgeryUpcoming = mineA.filter(
+      (a) => a.type === 'surgery' && a.date >= todayDate && a.status === 'scheduled'
+    ).length;
+    const todayAppts = mineA.filter((a) => a.date === todayDate).length;
+    return [
+      {
+        title: 'Upcoming surgeries',
+        value: String(surgeryUpcoming),
+        sub: 'Scheduled (from server)',
+        icon: StethoscopeIcon,
+        color: '#3b82f6',
+        bg: '#eff6ff',
+      },
+      {
+        title: "Today's visits",
+        value: String(todayAppts),
+        sub: 'Appointments today',
+        icon: Calendar,
+        color: '#f59e0b',
+        bg: '#fef3c7',
+      },
+      {
+        title: 'My patients',
+        value: String(mineP.length),
+        sub: 'Assigned to you',
+        icon: Activity,
+        color: '#10b981',
+        bg: '#d1fae5',
+      },
+    ];
+  }, [appointments, patients, userId, todayDate]);
+
+  const todayAppointments = useMemo(() => {
+    return appointments
+      .filter((a) => a.date === todayDate && a.doctorId === userId)
+      .sort((a, b) => a.time.localeCompare(b.time));
+  }, [appointments, userId, todayDate]);
 
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
       <View style={styles.contentContainer}>
+        {loadError && (
+          <View style={styles.errorBanner}>
+            <Text style={styles.errorBannerText}>{loadError}</Text>
+          </View>
+        )}
+        {loading && (
+          <View style={styles.loadingRow}>
+            <ActivityIndicator color="#3b82f6" />
+            <Text style={styles.loadingText}>Loading dashboard…</Text>
+          </View>
+        )}
 
         {/* ROW 1: STATUS CARDS */}
         <View style={styles.row}>
-          {stats.map((s, i) => (
+          {statCards.map((s, i) => (
             <View key={i} style={styles.statCard}>
               <View style={styles.statTop}>
                 <View>
@@ -333,15 +422,17 @@ export default function DashboardScreen() {
               <View>
                 <Text style={{ fontSize: 10, color: '#64748b', marginBottom: 2 }}>Patients</Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#1e293b' }}>25</Text>
-                  <Text style={{ fontSize: 10, color: '#10b981', fontWeight: '700' }}>+10%</Text>
+                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#1e293b' }}>
+                    {patients.filter((p) => p.assignedDoctorId === userId).length}
+                  </Text>
                 </View>
               </View>
               <View>
-                <Text style={{ fontSize: 10, color: '#64748b', marginBottom: 2 }}>New Patients</Text>
+                <Text style={{ fontSize: 10, color: '#64748b', marginBottom: 2 }}>New-type visits</Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#1e293b' }}>3</Text>
-                  <Text style={{ fontSize: 10, color: '#10b981', fontWeight: '700' }}>+5%</Text>
+                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#1e293b' }}>
+                    {appointments.filter((a) => a.doctorId === userId && a.type === 'new').length}
+                  </Text>
                 </View>
               </View>
             </View>
@@ -351,7 +442,7 @@ export default function DashboardScreen() {
             <View style={styles.cardHeader}>
               <Text style={styles.cardTitle}>Schedule</Text>
             </View>
-            <MiniCalendar />
+            <MiniCalendar appointments={appointments} />
           </View>
 
           <View style={[styles.card, { flex: 1 }]}>
@@ -407,7 +498,9 @@ export default function DashboardScreen() {
                     <View style={{ width: 24, height: 24, borderRadius: 12, backgroundColor: '#cbd5e1' }} />
                     <Text style={[styles.tdText, { fontSize: 10 }]} numberOfLines={1}>{a.patientName}</Text>
                   </View>
-                  <Text style={[styles.td, { flex: 1, fontSize: 10 }]}>{a.type === 'follow-up' ? 'Follow-up' : 'New'}</Text>
+                  <Text style={[styles.td, { flex: 1, fontSize: 10 }]}>
+                    {a.type === 'follow-up' ? 'Follow-up' : a.type === 'surgery' ? 'Surgery' : 'New'}
+                  </Text>
                   <View style={{ flex: 1.2 }}>
                     <View style={[
                       styles.tag,
@@ -516,6 +609,16 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 12,
   },
+  errorBanner: {
+    backgroundColor: "#fef2f2",
+    borderRadius: 12,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: "#fecaca",
+  },
+  errorBannerText: { fontSize: 12, color: "#b91c1c" },
+  loadingRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  loadingText: { fontSize: 12, color: "#64748b" },
   row: {
     flexDirection: "row",
     gap: 12,

@@ -1,17 +1,39 @@
 import { StyleSheet, Text, View, ScrollView, TouchableOpacity } from 'react-native';
 import { router } from 'expo-router';
 import { Calendar, Clock, User, Plus, ChevronRight } from 'lucide-react-native';
-import { appointments } from '@/mocks/medical-data';
-import { useState, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useUser } from '@/contexts/user-context';
+import type { Appointment } from '@/types/medical';
+import { apiFetch } from '@/services/api';
 
 type DateFilter = 'today' | 'upcoming' | 'all';
 
 export default function AppointmentsScreen() {
   const { userId } = useUser();
   const [dateFilter, setDateFilter] = useState<DateFilter>('today');
+  const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [loading, setLoading] = useState(false);
 
-  const today = '2026-01-23';
+  const today = new Date().toISOString().split('T')[0];
+
+  useEffect(() => {
+    let mounted = true;
+    setLoading(true);
+    apiFetch<Appointment[]>('/appointments/')
+      .then((data) => {
+        if (mounted) setAppointments(data);
+      })
+      .catch((e) => {
+        console.error('Failed to load appointments:', e);
+        if (mounted) setAppointments([]);
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const filteredAppointments = useMemo(() => {
     return appointments
@@ -85,7 +107,17 @@ export default function AppointmentsScreen() {
         </View>
 
         <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
-          {Object.keys(groupedAppointments).length === 0 ? (
+          {loading ? (
+            <View style={styles.card}>
+              <View style={styles.cardHeader}>
+                <Text style={styles.cardTitle}>Appointments</Text>
+              </View>
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyText}>Loading appointments…</Text>
+                <Text style={styles.emptySubtext}>Connecting to backend</Text>
+              </View>
+            </View>
+          ) : Object.keys(groupedAppointments).length === 0 ? (
             <View style={styles.card}>
               <View style={styles.cardHeader}>
                 <Text style={styles.cardTitle}>Appointments</Text>

@@ -11,10 +11,10 @@ import time
 def check_python_version():
     """Check if Python version is compatible"""
     if sys.version_info < (3, 8):
-        print("❌ Python 3.8+ is required")
+        print("[ERROR] Python 3.8+ is required")
         print(f"Current version: {sys.version}")
         return False
-    print(f"✅ Python version: {sys.version}")
+    print(f"[OK] Python version: {sys.version}")
     return True
 
 def check_dependencies():
@@ -23,20 +23,20 @@ def check_dependencies():
         import paddleocr
         import fastapi
         import uvicorn
-        print("✅ All required dependencies are installed")
+        print("[OK] All required dependencies are installed")
         return True
     except ImportError as e:
-        print(f"❌ Missing dependency: {e}")
+        print(f"[ERROR] Missing dependency: {e}")
         print("Please run: pip install -r requirements.txt")
         return False
 
 def start_backend():
     """Start the FastAPI backend server"""
     try:
-        print("🚀 Starting PaddleOCR Backend Server...")
-        print("📍 Server will be available at: http://localhost:8001")
-        print("📚 API Documentation: http://localhost:8001/docs")
-        print("🔍 Health Check: http://localhost:8001/health")
+        print("Starting PaddleOCR Backend Server...")
+        print("Server: http://127.0.0.1:8001")
+        print("API docs: http://127.0.0.1:8001/docs")
+        print("Health: http://127.0.0.1:8001/health")
         print("=" * 50)
         
         # Get the directory where the script is located
@@ -52,9 +52,9 @@ def start_backend():
         ], cwd=script_dir)
         
     except KeyboardInterrupt:
-        print("\n🛑 Server stopped by user")
+        print("\nServer stopped by user")
     except Exception as e:
-        print(f"❌ Failed to start server: {e}")
+        print(f"[ERROR] Failed to start server: {e}")
         return False
     
     return True
@@ -65,18 +65,18 @@ def test_backend():
         import requests
         response = requests.get("http://localhost:8001/health", timeout=5)
         if response.status_code == 200:
-            print("✅ Backend is responding correctly")
+            print("[OK] Backend is responding correctly")
             return True
         else:
-            print(f"❌ Backend responded with status: {response.status_code}")
+            print(f"[ERROR] Backend responded with status: {response.status_code}")
             return False
     except Exception as e:
-        print(f"❌ Backend test failed: {e}")
+        print(f"[ERROR] Backend test failed: {e}")
         return False
 
 def main():
     """Main function"""
-    print("🔧 PaddleOCR Backend Server Setup")
+    print("PaddleOCR Backend Server Setup")
     print("=" * 40)
     
     # Check Python version
@@ -87,8 +87,8 @@ def main():
     if not check_dependencies():
         return
     
-    print("\n🚀 Starting server...")
-    print("💡 Press Ctrl+C to stop the server")
+    print("\nStarting server...")
+    print("Press Ctrl+C to stop the server")
     print("=" * 40)
     
     # Start the server

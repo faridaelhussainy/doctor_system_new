@@ -1,6 +1,6 @@
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
-from ocr_service import process_ocr_image
+from ocr_service import process_ocr_image, process_medical_document
 import base64
 import io
 
@@ -59,6 +59,45 @@ async def ocr_endpoint(file: UploadFile = File(None), image_base64: str = Form(N
     except Exception as e:
         print(f"OCR processing error: {str(e)}")
         return {"error": f"Failed to process image: {str(e)}"}
+
+
+@app.get("/medical-report/process")
+async def medical_report_process_info():
+    """Browser-friendly hint: this URL expects POST + file upload (use /docs)."""
+    return {
+        "detail": "This endpoint requires POST with multipart form field 'file' (image or PDF).",
+        "try_it": "Open http://127.0.0.1:8001/docs → POST /medical-report/process → Try it out.",
+        "method": "POST",
+        "field_name": "file",
+    }
+
+
+@app.post("/medical-report/process")
+async def medical_report_process(
+    file: UploadFile = File(...),
+):
+    """
+    Full OCR + structured lab parse for images or PDFs.
+    Returns `structured` (ML-ready) + legacy `general_tests` / `ocr_lines`.
+    """
+    try:
+        data = await file.read()
+        fn = file.filename or ""
+        ct = file.content_type or "application/octet-stream"
+        result = process_medical_document(data, filename=fn, content_type=ct)
+        return result
+    except Exception as e:
+        print(f"medical-report error: {e}")
+        return {
+            "error": str(e),
+            "patient_name": "Error",
+            "general_tests": [],
+            "differential_counts": [],
+            "ocr_lines": [],
+            "structured": None,
+            "source": "error",
+        }
+
 
 @app.get("/test-ocr")
 async def test_ocr():

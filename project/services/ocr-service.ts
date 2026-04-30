@@ -9,13 +9,8 @@ export interface ScanResult {
     };
 }
 
-/**
- * Simulates sending an image to a self-hosted PaddleOCR server.
- * In production, replace `MOCK_DELAY` with a real fetch call.
- */
-/**
- * Sends an image to the FastAPI backend for real OCR and DeepSeek analysis.
- */
+import { getApiBaseUrl } from "@/services/api";
+
 export async function scanDocumentWithPaddle(imageUri: string): Promise<ScanResult> {
     console.log(`[AI Assistant] Scanning image: ${imageUri}`);
 
@@ -38,7 +33,7 @@ export async function scanDocumentWithPaddle(imageUri: string): Promise<ScanResu
     }
 
     try {
-        const response = await fetch('http://127.0.0.1:8000/ocr/scan', {
+        const response = await fetch(`${getApiBaseUrl()}/ocr/scan`, {
             method: 'POST',
             body: formData,
         });

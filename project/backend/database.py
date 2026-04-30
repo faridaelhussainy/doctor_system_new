@@ -6,7 +6,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL")
+from pathlib import Path
+
+_backend_dir = Path(__file__).resolve().parent
+_default_sqlite = f"sqlite:///{(_backend_dir / 'doctor_system.db').as_posix()}"
+
+SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", _default_sqlite)
 
 # For SQLite, we need to add connect_args={"check_same_thread": False}
 if SQLALCHEMY_DATABASE_URL.startswith("sqlite"):

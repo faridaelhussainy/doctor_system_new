@@ -1,32 +1,14 @@
 import { StyleSheet, Text, View, ScrollView, TouchableOpacity } from 'react-native';
 import { UserCircle, Shield, Bell, HelpCircle, LogOut, ChevronRight } from 'lucide-react-native';
 import { useUser } from '@/contexts/user-context';
-import { UserRole } from '@/types/medical';
-import { useState } from 'react';
+import { useAuth } from '@/contexts/auth-context';
 
 export default function ProfileScreen() {
-  const { userName, role, setRole, setUserName, setUserId } = useUser();
-  const [showRoleSelector, setShowRoleSelector] = useState(false);
+  const { userName, role, identifier } = useUser();
+  const { logout } = useAuth();
 
-  const roleOptions: { role: UserRole; name: string; description: string }[] = [
-    { role: 'doctor', name: 'Doctor', description: 'Full access to all patient data and clinical features' },
-    { role: 'nurse', name: 'Nurse', description: 'View patient data and record vitals' },
-    { role: 'admin', name: 'Admin', description: 'System administration and user management' },
-  ];
-
-  const handleRoleChange = (newRole: UserRole) => {
-    setRole(newRole);
-    if (newRole === 'doctor') {
-      setUserName('Dr. Ahmed Hassan');
-      setUserId('d1');
-    } else if (newRole === 'nurse') {
-      setUserName('Nurse Sana Mahmoud');
-      setUserId('n1');
-    } else {
-      setUserName('Admin Tarek Fathy');
-      setUserId('a1');
-    }
-    setShowRoleSelector(false);
+  const handleLogout = async () => {
+    await logout();
   };
 
   return (
@@ -49,41 +31,18 @@ export default function ProfileScreen() {
             <View style={styles.cardHeader}>
               <Text style={styles.cardTitle}>Account Settings</Text>
             </View>
-            <TouchableOpacity
-              style={styles.docRow}
-              onPress={() => setShowRoleSelector(!showRoleSelector)}
-            >
+            <View style={styles.docRow}>
               <View style={[styles.iconBox, { backgroundColor: '#eff6ff' }]}>
                 <Shield size={16} color="#3b82f6" />
               </View>
               <View style={{ flex: 1, marginLeft: 10 }}>
                 <Text style={styles.docName}>Role & Permissions</Text>
-                <Text style={styles.docSub}>Current: {role}</Text>
+                <Text style={styles.docSub}>
+                  Doctor — full clinical access
+                  {identifier ? ` · ${identifier}` : ''}
+                </Text>
               </View>
-              <ChevronRight size={18} color="#94a3b8" />
-            </TouchableOpacity>
-
-            {showRoleSelector && (
-              <View style={styles.roleSelector}>
-                {roleOptions.map((option) => (
-                  <TouchableOpacity
-                    key={option.role}
-                    style={[styles.roleOption, role === option.role && styles.roleOptionActive]}
-                    onPress={() => handleRoleChange(option.role)}
-                  >
-                    <View style={styles.roleOptionContent}>
-                      <Text style={styles.roleOptionName}>{option.name}</Text>
-                      <Text style={styles.roleOptionDescription}>{option.description}</Text>
-                    </View>
-                    {role === option.role && (
-                      <View style={styles.roleCheckmark}>
-                        <Text style={styles.checkmarkText}>✓</Text>
-                      </View>
-                    )}
-                  </TouchableOpacity>
-                ))}
-              </View>
-            )}
+            </View>
 
             <TouchableOpacity style={styles.docRow}>
               <View style={[styles.iconBox, { backgroundColor: '#eff6ff' }]}>
@@ -114,7 +73,7 @@ export default function ProfileScreen() {
           </View>
 
           <View style={styles.card}>
-            <TouchableOpacity style={[styles.docRow, { borderBottomWidth: 0 }]}>
+            <TouchableOpacity style={[styles.docRow, { borderBottomWidth: 0 }]} onPress={handleLogout}>
               <View style={[styles.iconBox, { backgroundColor: '#fee2e2' }]}>
                 <LogOut size={16} color="#dc2626" />
               </View>
@@ -163,54 +122,6 @@ const styles = StyleSheet.create({
   iconBox: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
   docName: { fontSize: 12, fontWeight: '600', color: '#1e293b' },
   docSub: { fontSize: 11, color: '#64748b', marginTop: 2 },
-  roleSelector: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    padding: 10,
-    marginBottom: 12,
-    gap: 8,
-    shadowColor: "#000", shadowOpacity: 0.03, shadowRadius: 4, elevation: 1,
-  },
-  roleOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 10,
-    borderRadius: 12,
-    backgroundColor: '#eff6ff',
-    gap: 12,
-  },
-  roleOptionActive: {
-    backgroundColor: '#fff',
-    borderWidth: 2,
-    borderColor: '#3b82f6',
-  },
-  roleOptionContent: {
-    flex: 1,
-  },
-  roleOptionName: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#1e293b',
-    marginBottom: 2,
-  },
-  roleOptionDescription: {
-    fontSize: 11,
-    color: '#64748b',
-    fontWeight: '500',
-  },
-  roleCheckmark: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: '#3b82f6',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkmarkText: {
-    fontSize: 12,
-    color: '#ffffff',
-    fontWeight: '700',
-  },
   footer: {
     alignItems: 'center',
     paddingBottom: 20,

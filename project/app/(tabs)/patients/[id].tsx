@@ -1,6 +1,7 @@
 import { StyleSheet, Text, View, TouchableOpacity, Modal, ScrollView, TextInput, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, Stack } from 'expo-router';
+import { Audio } from 'expo-av';
 import Svg, { Polyline, Circle as SvgCircle, G, Text as SvgText, Path, Defs, LinearGradient, Stop } from 'react-native-svg';
 import {
   User,
@@ -14,15 +15,28 @@ import {
   ChevronRight,
   FileText,
   TrendingUp,
-  TrendingDown
+  TrendingDown,
+  Mic,
+  Pause,
+  Square,
+  Save,
 } from 'lucide-react-native';
-import { patients, visits, labReports, labValueHistory, reportTitleToMetrics } from '@/mocks/medical-data';
-import type { LabReport } from '@/types/medical';
+import { labValueHistory, reportTitleToMetrics } from '@/mocks/medical-data';
 import drugNames from '@/data/drug-names.json';
 import { useUser } from '@/contexts/user-context';
 import { useState, useRef, useEffect } from 'react';
+import type {
+  Patient,
+  Visit,
+  LabReport,
+  Prescription,
+  ConsultationStructuredReport,
+  ConsultationTranscriptionResult,
+  ConsultationReportRecord,
+} from '@/types/medical';
+import { apiFetch } from '@/services/api';
 
-type ModalType = 'history' | 'meds' | 'reports' | 'visits' | 'prescription' | 'labTrend' | null;
+type ModalType = 'history' | 'meds' | 'reports' | 'visits' | 'prescription' | 'labTrend' | 'prescriptionHistory' | 'consultation' | 'consultationHistory' | null;
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -213,7 +227,24 @@ export default function PatientCockpitScreen() {
   const { userName } = useUser();
   const [activeModal, setActiveModal] = useState<ModalType>(null);
   const [selectedLabReport, setSelectedLabReport] = useState<LabReport | null>(null);
+  const [patient, setPatient] = useState<Patient | null>(null);
+  const [patientVisits, setPatientVisits] = useState<Visit[]>([]);
+  const [patientReports, setPatientReports] = useState<LabReport[]>([]);
+  const [loading, setLoading] = useState(false);
   const [prescriptionText, setPrescriptionText] = useState('');
+  const [prescriptionHistory, setPrescriptionHistory] = useState<Prescription[]>([]);
+  const [consultationHistory, setConsultationHistory] = useState<ConsultationReportRecord[]>([]);
+  const [consultationTranscript, setConsultationTranscript] = useState('');
+  const [consultationKeywords, setConsultationKeywords] = useState<string[]>([]);
+  const [consultationReport, setConsultationReport] = useState<ConsultationStructuredReport>({
+    chief_complaint: '',
+    symptoms: [],
+    duration: '',
+    medical_history: [],
+    medications: [],
+    doctor_notes: '',
+    impression: '',
+  });
   const [addedMeds, setAddedMeds] = useState<string[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -222,6 +253,15 @@ export default function PatientCockpitScreen() {
   const parseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suggestionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dosageInputRef = useRef<TextInput>(null);
+  const recordingRef = useRef<unknown>(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [audioUri, setAudioUri] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [lastTranscript, setLastTranscript] = useState('');
+  const [isSavingPrescription, setIsSavingPrescription] = useState(false);
+  const [isSavingConsultation, setIsSavingConsultation] = useState(false);
   const drugs = drugNames as string[];
 
   useEffect(() => () => {
@@ -237,14 +277,55 @@ export default function PatientCockpitScreen() {
 
   const [expandedReportId, setExpandedReportId] = useState<string | null>(null);
 
-  const patient = patients.find((p) => p.id === id);
-  const patientVisits = visits.filter((v) => v.patientId === id);
-  const patientReports = labReports.filter((r) => r.patientId === id);
+  useEffect(() => {
+    let mounted = true;
+    if (!id) return;
+    setLoading(true);
+    Promise.all([
+      apiFetch<Patient>(`/patients/${id}`),
+      apiFetch<Visit[]>(`/visits/?patient_id=${encodeURIComponent(id)}`),
+      apiFetch<LabReport[]>(`/lab-reports/?patient_id=${encodeURIComponent(id)}`),
+      apiFetch<Prescription[]>(`/patients/${encodeURIComponent(id)}/prescriptions`).catch(() => []),
+      apiFetch<ConsultationReportRecord[]>(`/patients/${encodeURIComponent(id)}/consultation-reports`).catch(() => []),
+    ])
+      .then(([p, v, r, rx, consult]) => {
+        if (!mounted) return;
+        setPatient(p);
+        // Most-recent-first feels best for this screen
+        setPatientVisits([...v].sort((a, b) => b.date.localeCompare(a.date)));
+        setPatientReports([...r].sort((a, b) => b.date.localeCompare(a.date)));
+        setPrescriptionHistory(rx);
+        setConsultationHistory(consult);
+      })
+      .catch((e) => {
+        console.error("Failed to load patient cockpit data:", e);
+        if (!mounted) return;
+        setPatient(null);
+        setPatientVisits([]);
+        setPatientReports([]);
+        setPrescriptionHistory([]);
+        setConsultationHistory([]);
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [id]);
+
+  if (loading && !patient) {
+    return (
+      <View style={styles.container}>
+        <Text style={styles.errorText}>Loading patient…</Text>
+      </View>
+    );
+  }
 
   if (!patient) {
     return (
       <View style={styles.container}>
-        <Text style={styles.errorText}>Patient not found</Text>
+        <Text style={styles.errorText}>Patient not found (backend)</Text>
       </View>
     );
   }
@@ -365,7 +446,6 @@ export default function PatientCockpitScreen() {
     try {
       // expo-print is optional: if missing, we fall back to window.print on web
       // @ts-ignore -- module may be missing until: npx expo install expo-print
-      // eslint-disable-next-line import/no-unresolved
       const Print = await import('expo-print');
       await Print.printAsync({ html });
     } catch {
@@ -378,6 +458,165 @@ export default function PatientCockpitScreen() {
           win.close();
         }
       }
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    try {
+      setVoiceError(null);
+      const permission = await Audio.requestPermissionsAsync();
+      if (!permission.granted) {
+        setVoiceError('Microphone permission denied');
+        return;
+      }
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: true,
+        playsInSilentModeIOS: true,
+      });
+      const rec = new Audio.Recording();
+      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
+      await rec.startAsync();
+      recordingRef.current = rec;
+      setAudioUri(null);
+      setIsRecording(true);
+      setIsPaused(false);
+    } catch (e) {
+      console.error(e);
+      setVoiceError('Failed to start recording');
+    }
+  };
+
+  const pauseVoiceRecording = async () => {
+    try {
+      const rec = recordingRef.current as { pauseAsync?: () => Promise<void> } | null;
+      if (!rec?.pauseAsync) return;
+      await rec.pauseAsync();
+      setIsPaused(true);
+    } catch (e) {
+      console.error(e);
+      setVoiceError('Failed to pause recording');
+    }
+  };
+
+  const resumeVoiceRecording = async () => {
+    try {
+      const rec = recordingRef.current as { startAsync?: () => Promise<void> } | null;
+      if (!rec?.startAsync) return;
+      await rec.startAsync();
+      setIsPaused(false);
+    } catch (e) {
+      console.error(e);
+      setVoiceError('Failed to resume recording');
+    }
+  };
+
+  const stopVoiceRecording = async () => {
+    try {
+      const rec = recordingRef.current as { stopAndUnloadAsync?: () => Promise<void>; getURI?: () => string | null } | null;
+      if (!rec?.stopAndUnloadAsync) return;
+      await rec.stopAndUnloadAsync();
+      const uri = rec.getURI?.() ?? null;
+      setAudioUri(uri);
+      setIsRecording(false);
+      setIsPaused(false);
+      recordingRef.current = null;
+    } catch (e) {
+      console.error(e);
+      setVoiceError('Failed to stop recording');
+    }
+  };
+
+  const transcribeRecordedAudio = async () => {
+    if (!audioUri) {
+      setVoiceError('No recorded audio found');
+      return;
+    }
+    try {
+      setVoiceError(null);
+      setIsTranscribing(true);
+      // Live-recording flow: send raw audio bytes (no multipart upload field / no file picker).
+      const audioResp = await fetch(audioUri);
+      const audioBlob = await audioResp.blob();
+      const result = await apiFetch<ConsultationTranscriptionResult>('/consultations/transcribe-live', {
+        method: 'POST',
+        timeoutMs: 180000,
+        headers: {
+          'Content-Type': (audioBlob.type || 'audio/m4a'),
+          'x-audio-name': `consultation-${Date.now()}.m4a`,
+        },
+        body: audioBlob,
+      });
+      setLastTranscript(result.transcript || '');
+      setConsultationTranscript(result.transcript || '');
+      setConsultationReport(result.report);
+      setConsultationKeywords(result.highlighted_keywords || []);
+    } catch (e) {
+      console.error(e);
+      setVoiceError(e instanceof Error ? e.message : 'Transcription failed');
+    } finally {
+      setIsTranscribing(false);
+    }
+  };
+
+  const saveConsultationReport = async () => {
+    if (!patient?.id) return;
+    if (!consultationTranscript.trim()) {
+      setVoiceError('Transcript is empty. Please record and transcribe first.');
+      return;
+    }
+    try {
+      setVoiceError(null);
+      setIsSavingConsultation(true);
+      const saved = await apiFetch<ConsultationReportRecord>(`/patients/${encodeURIComponent(patient.id)}/consultation-reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          doctorName: userName,
+          transcript: consultationTranscript,
+          report: consultationReport,
+        }),
+      });
+      setConsultationHistory((prev) => [saved, ...prev]);
+      setActiveModal(null);
+    } catch (e) {
+      console.error(e);
+      setVoiceError(e instanceof Error ? e.message : 'Failed to save consultation report');
+    } finally {
+      setIsSavingConsultation(false);
+    }
+  };
+
+  const savePrescription = async () => {
+    if (!patient?.id) return;
+    const text = prescriptionText.trim();
+    if (!text) {
+      setVoiceError('Prescription text is empty');
+      return;
+    }
+    try {
+      setVoiceError(null);
+      setIsSavingPrescription(true);
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const body = {
+        doctorName: userName,
+        bodyText: text,
+        transcriptText: lastTranscript || undefined,
+        medications: lines.filter((l) => /mg|ml|tablet|capsule|tab|syrup|once|twice|daily/i.test(l)),
+        notes: lines.filter((l) => !/take|before|after|daily|times|hours|sleep|food/i.test(l)).slice(0, 8).join('\n') || undefined,
+        instructions: lines.filter((l) => /take|before|after|daily|times|hours|sleep|food/i.test(l)).slice(0, 8).join('\n') || undefined,
+      };
+      const saved = await apiFetch<Prescription>(`/patients/${encodeURIComponent(patient.id)}/prescriptions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      setPrescriptionHistory((prev) => [saved, ...prev]);
+      setActiveModal(null);
+    } catch (e) {
+      console.error(e);
+      setVoiceError(e instanceof Error ? e.message : 'Failed to save prescription');
+    } finally {
+      setIsSavingPrescription(false);
     }
   };
 
@@ -443,7 +682,11 @@ export default function PatientCockpitScreen() {
             <View style={styles.paneHeader}>
               <Text style={styles.paneTitle}>Care & Prescriptions</Text>
             </View>
-            <View style={styles.paneBody}>
+            <ScrollView
+              style={styles.paneBody}
+              contentContainerStyle={styles.paneBodyScroll}
+              showsVerticalScrollIndicator
+            >
               <View style={styles.flagsRow}>
                 {patient.allergies.length > 0 && (
                   <View style={[styles.flagChip, { backgroundColor: '#fef2f2' }]}>
@@ -456,13 +699,13 @@ export default function PatientCockpitScreen() {
                   </View>
                 )}
               </View>
-              <View style={styles.divider} />
+              <View style={styles.sectionSpacer} />
               <TouchableOpacity style={styles.writePrescriptionBtn} onPress={() => setActiveModal('prescription')}>
                 <Pill size={18} color="#fff" />
                 <Text style={styles.writePrescriptionBtnText}>Write Prescription</Text>
               </TouchableOpacity>
-              <View style={styles.divider} />
-              <View style={[styles.cardSimple, styles.cardFill]}>
+              <View style={styles.sectionSpacer} />
+              <View style={styles.cardSimpleCompact}>
                 <Text style={styles.cardSimpleTitle}>Medications ({patient.currentMedications.length})</Text>
                 {patient.currentMedications.slice(0, 2).map((med, i) => (
                   <View key={i} style={styles.medRow}>
@@ -481,7 +724,33 @@ export default function PatientCockpitScreen() {
                   </TouchableOpacity>
                 </View>
               </View>
-            </View>
+              <View style={styles.sectionSpacer} />
+              <View style={styles.cardSimpleCompact}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                  <FileText size={16} color="#2563eb" />
+                  <Text style={styles.cardSimpleTitle}>Prescription Reports</Text>
+                </View>
+                {prescriptionHistory.length > 0 ? (
+                  <>
+                    {prescriptionHistory.slice(0, 3).map((rx) => (
+                      <View key={rx.id} style={styles.rxRow}>
+                        <Text style={styles.rxDate} numberOfLines={1}>
+                          {rx.createdAt ? new Date(rx.createdAt).toLocaleString() : 'Saved'}
+                        </Text>
+                        <Text style={styles.rxPreview} numberOfLines={2}>
+                          {rx.bodyText}
+                        </Text>
+                      </View>
+                    ))}
+                    <TouchableOpacity onPress={() => setActiveModal('prescriptionHistory')}>
+                      <Text style={styles.linkTextSmall}>View all saved prescriptions</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : (
+                  <Text style={styles.emptyText}>No saved prescription reports yet.</Text>
+                )}
+              </View>
+            </ScrollView>
           </View>
 
           {/* CENTER PANE - ACTIVE TREATMENT */}
@@ -550,13 +819,36 @@ export default function PatientCockpitScreen() {
               )}
 
               <View style={styles.actionRow}>
-                <TouchableOpacity style={styles.primaryBtn}>
+                <TouchableOpacity style={styles.primaryBtn} onPress={() => setActiveModal('consultation')}>
                   <Plus size={16} color="#fff" />
                   <Text style={styles.primaryBtnText}>Start Consultation</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.secondaryBtn} onPress={() => setActiveModal('visits')}>
                   <Text style={styles.secondaryBtnText}>History</Text>
                 </TouchableOpacity>
+              </View>
+
+              <View style={styles.consultSummaryCard}>
+                <View style={styles.consultSummaryHeader}>
+                  <Text style={styles.consultSummaryTitle}>Consultation Reports</Text>
+                  <TouchableOpacity onPress={() => setActiveModal('consultationHistory')}>
+                    <Text style={styles.linkTextSmall}>View all</Text>
+                  </TouchableOpacity>
+                </View>
+                {consultationHistory.length > 0 ? (
+                  <View style={styles.consultSummaryBody}>
+                    <Text style={styles.consultSummaryDate}>
+                      {consultationHistory[0].createdAt
+                        ? new Date(consultationHistory[0].createdAt).toLocaleString()
+                        : 'Saved'}
+                    </Text>
+                    <Text style={styles.consultSummaryText} numberOfLines={2}>
+                      {consultationHistory[0].report?.chief_complaint || consultationHistory[0].transcript || 'No summary'}
+                    </Text>
+                  </View>
+                ) : (
+                  <Text style={styles.emptyText}>No consultation report saved yet.</Text>
+                )}
               </View>
             </View>
           </View>
@@ -734,6 +1026,100 @@ export default function PatientCockpitScreen() {
 
         {/* Write Prescription Modal: Current Medications (drag/tap) + text area + dosage step + Print */}
         <DetailModal
+          title="Start Consultation"
+          visible={activeModal === 'consultation'}
+          onClose={() => setActiveModal(null)}
+        >
+          <Text style={styles.label}>Consultation Voice Recorder</Text>
+          <View style={styles.voiceControls}>
+            {!isRecording ? (
+              <TouchableOpacity style={styles.voiceBtnPrimary} onPress={startVoiceRecording}>
+                <Mic size={16} color="#fff" />
+                <Text style={styles.voiceBtnPrimaryText}>Start Recording</Text>
+              </TouchableOpacity>
+            ) : (
+              <>
+                <TouchableOpacity style={styles.voiceBtn} onPress={isPaused ? resumeVoiceRecording : pauseVoiceRecording}>
+                  {isPaused ? <Mic size={15} color="#0f172a" /> : <Pause size={15} color="#0f172a" />}
+                  <Text style={styles.voiceBtnText}>{isPaused ? 'Resume' : 'Pause'}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.voiceBtnDanger} onPress={stopVoiceRecording}>
+                  <Square size={15} color="#fff" />
+                  <Text style={styles.voiceBtnDangerText}>Stop</Text>
+                </TouchableOpacity>
+              </>
+            )}
+            <TouchableOpacity style={styles.voiceBtn} onPress={transcribeRecordedAudio} disabled={!audioUri || isTranscribing}>
+              <FileText size={15} color="#0f172a" />
+              <Text style={styles.voiceBtnText}>{isTranscribing ? 'Transcribing…' : 'Generate Report'}</Text>
+            </TouchableOpacity>
+          </View>
+          {isRecording ? <Text style={styles.recordingLiveText}>Recording live consultation...</Text> : null}
+          {voiceError ? <Text style={styles.voiceError}>{voiceError}</Text> : null}
+          {consultationHistory.length > 0 ? (
+            <Text style={styles.voiceMeta}>Previous saved consultation reports: {consultationHistory.length}</Text>
+          ) : null}
+
+          <Text style={[styles.label, { marginTop: 12 }]}>Transcript</Text>
+          <TextInput
+            style={[styles.prescriptionInput, styles.consultInputBox]}
+            multiline
+            value={consultationTranscript}
+            onChangeText={setConsultationTranscript}
+            placeholder="Transcript will appear here..."
+            placeholderTextColor="#94a3b8"
+          />
+
+          {consultationKeywords.length > 0 && (
+            <>
+              <Text style={[styles.label, { marginTop: 10 }]}>Highlighted Keywords</Text>
+              <Text style={styles.keywordText}>{consultationKeywords.slice(0, 16).join(', ')}</Text>
+            </>
+          )}
+
+          <Text style={[styles.label, { marginTop: 12 }]}>Structured Medical Report</Text>
+          <TextInput style={styles.consultField} value={consultationReport.chief_complaint} onChangeText={(v) => setConsultationReport((r) => ({ ...r, chief_complaint: v }))} placeholder="Chief complaint" />
+          <TextInput style={styles.consultField} value={consultationReport.symptoms.join(', ')} onChangeText={(v) => setConsultationReport((r) => ({ ...r, symptoms: v.split(',').map((x) => x.trim()).filter(Boolean) }))} placeholder="Symptoms (comma separated)" />
+          <TextInput style={styles.consultField} value={consultationReport.duration} onChangeText={(v) => setConsultationReport((r) => ({ ...r, duration: v }))} placeholder="Duration" />
+          <TextInput style={styles.consultField} value={consultationReport.medical_history.join(', ')} onChangeText={(v) => setConsultationReport((r) => ({ ...r, medical_history: v.split(',').map((x) => x.trim()).filter(Boolean) }))} placeholder="Medical history (comma separated)" />
+          <TextInput style={styles.consultField} value={consultationReport.medications.join(', ')} onChangeText={(v) => setConsultationReport((r) => ({ ...r, medications: v.split(',').map((x) => x.trim()).filter(Boolean) }))} placeholder="Medications (comma separated)" />
+          <TextInput style={[styles.consultField, styles.consultFieldMulti]} multiline value={consultationReport.doctor_notes} onChangeText={(v) => setConsultationReport((r) => ({ ...r, doctor_notes: v }))} placeholder="Doctor notes" />
+          <TextInput style={styles.consultField} value={consultationReport.impression} onChangeText={(v) => setConsultationReport((r) => ({ ...r, impression: v }))} placeholder="Impression" />
+
+          <TouchableOpacity style={styles.savePrescriptionBtn} onPress={saveConsultationReport} disabled={isSavingConsultation}>
+            <Save size={18} color="#fff" />
+            <Text style={styles.printBtnText}>{isSavingConsultation ? 'Saving…' : 'Save Consultation Report'}</Text>
+          </TouchableOpacity>
+        </DetailModal>
+
+        <DetailModal
+          title="Consultation Reports"
+          visible={activeModal === 'consultationHistory'}
+          onClose={() => setActiveModal(null)}
+        >
+          {consultationHistory.length === 0 ? (
+            <Text style={styles.emptyText}>No consultation report saved yet.</Text>
+          ) : (
+            consultationHistory.map((c) => (
+              <View key={c.id} style={styles.modalCard}>
+                <View style={styles.modalCardHeader}>
+                  <Text style={styles.modalDate}>
+                    {c.createdAt ? new Date(c.createdAt).toLocaleString() : 'Saved'}
+                  </Text>
+                  <Text style={styles.modalType}>CONSULT</Text>
+                </View>
+                <Text style={styles.modalSubText}>Chief complaint: {c.report?.chief_complaint || '-'}</Text>
+                {c.report?.symptoms?.length ? (
+                  <Text style={styles.modalNote}>Symptoms: {c.report.symptoms.join(', ')}</Text>
+                ) : null}
+                {c.report?.impression ? <Text style={styles.modalNote}>Impression: {c.report.impression}</Text> : null}
+                {c.transcript ? <Text style={styles.modalNote}>{c.transcript}</Text> : null}
+              </View>
+            ))
+          )}
+        </DetailModal>
+
+        <DetailModal
           title="Write Prescription"
           visible={activeModal === 'prescription'}
           onClose={() => { setPendingDosageFor(null); setDosageInput(''); setActiveModal(null); }}
@@ -835,6 +1221,33 @@ export default function PatientCockpitScreen() {
             <FileText size={18} color="#fff" />
             <Text style={styles.printBtnText}>Print Prescription</Text>
           </TouchableOpacity>
+          <TouchableOpacity style={styles.savePrescriptionBtn} onPress={savePrescription} disabled={isSavingPrescription}>
+            <Save size={18} color="#fff" />
+            <Text style={styles.printBtnText}>{isSavingPrescription ? 'Saving…' : 'Save to Patient Record'}</Text>
+          </TouchableOpacity>
+        </DetailModal>
+
+        <DetailModal
+          title="Prescription Reports"
+          visible={activeModal === 'prescriptionHistory'}
+          onClose={() => setActiveModal(null)}
+        >
+          {prescriptionHistory.length === 0 ? (
+            <Text style={styles.emptyText}>No saved prescription reports yet.</Text>
+          ) : (
+            prescriptionHistory.map((rx) => (
+              <View key={rx.id} style={styles.modalCard}>
+                <View style={styles.modalCardHeader}>
+                  <Text style={styles.modalDate}>
+                    {rx.createdAt ? new Date(rx.createdAt).toLocaleString() : 'Saved'}
+                  </Text>
+                  <Text style={styles.modalType}>RX</Text>
+                </View>
+                {rx.doctorName ? <Text style={styles.modalSubText}>Doctor: {rx.doctorName}</Text> : null}
+                <Text style={styles.modalNote}>{rx.bodyText}</Text>
+              </View>
+            ))
+          )}
         </DetailModal>
 
       </SafeAreaView>
@@ -932,6 +1345,8 @@ const styles = StyleSheet.create({
   },
   paneTitle: { fontSize: 11, fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: 0.5 },
   paneBody: { flex: 1, padding: 12, minHeight: 0 },
+  paneBodyScroll: { paddingBottom: 16 },
+  sectionSpacer: { height: 10 },
   divider: { height: 1, backgroundColor: '#e2e8f0', marginVertical: 8 },
   label: { fontSize: 11, fontWeight: '700', color: '#94a3b8', textTransform: 'uppercase', marginBottom: 8 },
   section: { marginBottom: 0 },
@@ -946,12 +1361,42 @@ const styles = StyleSheet.create({
     borderColor: '#e2e8f0',
   },
   cardFill: { flex: 1, minHeight: 0 },
+  cardSimpleCompact: {
+    backgroundColor: '#ffffff',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    overflow: 'hidden',
+  },
   cardSimpleTitle: {
     fontSize: 12,
     fontWeight: '700',
     color: '#334155',
     marginBottom: 8,
   },
+  financeTotal: { fontSize: 13, fontWeight: '800', color: '#0f172a', marginBottom: 4 },
+  financeMeta: { fontSize: 10, color: '#64748b', marginBottom: 8, lineHeight: 14 },
+  finRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f8fafc',
+    gap: 8,
+  },
+  finDate: { fontSize: 10, color: '#64748b', flex: 1 },
+  finAmt: { fontSize: 10, fontWeight: '600', color: '#334155' },
+  rxRow: {
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+    gap: 2,
+  },
+  rxDate: { fontSize: 9, color: '#64748b', fontWeight: '600' },
+  rxPreview: { fontSize: 10, color: '#334155', lineHeight: 14 },
   medRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1064,6 +1509,26 @@ const styles = StyleSheet.create({
   primaryBtnText: { color: '#fff', fontWeight: '600', fontSize: 13 },
   secondaryBtn: { width: 80, backgroundColor: '#f1f5f9', height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
   secondaryBtnText: { color: '#475569', fontWeight: '600', fontSize: 13 },
+  consultSummaryCard: {
+    marginHorizontal: 12,
+    marginBottom: 12,
+    marginTop: 2,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 10,
+    backgroundColor: '#f8fafc',
+  },
+  consultSummaryHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  consultSummaryTitle: { fontSize: 12, fontWeight: '700', color: '#334155' },
+  consultSummaryBody: { gap: 4 },
+  consultSummaryDate: { fontSize: 10, color: '#64748b', fontWeight: '600' },
+  consultSummaryText: { fontSize: 12, color: '#0f172a', lineHeight: 17 },
   emptyState: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   emptyText: { color: '#94a3b8' },
 
@@ -1177,7 +1642,86 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     marginTop: 16,
   },
+  savePrescriptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#16a34a',
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: 10,
+    marginTop: 10,
+  },
   printBtnText: { fontSize: 15, fontWeight: '600', color: '#fff' },
+  voiceControls: { flexDirection: 'row', gap: 8, marginTop: 12, flexWrap: 'wrap' },
+  voiceBtnPrimary: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#2563eb',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  voiceBtnPrimaryText: { color: '#fff', fontWeight: '700', fontSize: 12 },
+  voiceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#e2e8f0',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  voiceBtnText: { color: '#0f172a', fontWeight: '700', fontSize: 12 },
+  voiceBtnDanger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#dc2626',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  voiceBtnDangerText: { color: '#fff', fontWeight: '700', fontSize: 12 },
+  voiceError: { marginTop: 8, color: '#b91c1c', fontSize: 12, fontWeight: '600' },
+  voiceMeta: { marginTop: 6, color: '#64748b', fontSize: 11 },
+  consultInputBox: {
+    minHeight: 110,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: '#fff',
+  },
+  consultField: {
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    fontSize: 13,
+    color: '#0f172a',
+    backgroundColor: '#fff',
+    marginBottom: 8,
+  },
+  consultFieldMulti: {
+    minHeight: 90,
+    textAlignVertical: 'top',
+  },
+  keywordText: {
+    fontSize: 12,
+    color: '#334155',
+    lineHeight: 17,
+  },
+  recordingLiveText: {
+    marginTop: 8,
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#dc2626',
+  },
   modalCard: { marginBottom: 12, padding: 12, backgroundColor: '#f8fafc', borderRadius: 12, borderWidth: 1, borderColor: '#e2e8f0' },
   modalCardHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
   modalDate: { fontSize: 13, color: '#64748b', fontWeight: '600' },

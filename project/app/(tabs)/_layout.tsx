@@ -1,10 +1,29 @@
-import { Tabs } from "expo-router";
-import { LayoutDashboard, FileText, Calendar, Bell, Bot, UserCircle } from "lucide-react-native";
+import { Tabs, Redirect } from "expo-router";
+import { LayoutDashboard, FileText, Calendar, Bot, UserCircle, Wallet } from "lucide-react-native";
 import React from "react";
-import { View, StyleSheet } from "react-native";
+import { View, StyleSheet, ActivityIndicator } from "react-native";
 import TopNavHeader from "@/components/TopNavHeader";
+import { useAuth } from "@/contexts/auth-context";
+import { useUser } from "@/contexts/user-context";
 
 export default function TabLayout() {
+  const { isReady, isAuthenticated } = useAuth();
+  const { role } = useUser();
+
+  if (!isReady) {
+    return (
+      <View style={styles.boot}>
+        <ActivityIndicator size="large" color="#3b82f6" />
+      </View>
+    );
+  }
+  if (!isAuthenticated) {
+    return <Redirect href="/login" />;
+  }
+  if (role === "receptionist") {
+    return <Redirect href="/receptionist" />;
+  }
+
   return (
     <View style={styles.wrapper}>
       <TopNavHeader />
@@ -39,17 +58,17 @@ export default function TabLayout() {
           }}
         />
         <Tabs.Screen
+          name="finance"
+          options={{
+            title: "Finance",
+            tabBarIcon: ({ color }: { color: string }) => <Wallet size={24} color={color} />,
+          }}
+        />
+        <Tabs.Screen
           name="ai-assistant"
           options={{
             title: "AI Assistant",
             tabBarIcon: ({ color }: { color: string }) => <Bot size={24} color={color} />,
-          }}
-        />
-        <Tabs.Screen
-          name="alerts"
-          options={{
-            title: "Alerts",
-            tabBarIcon: ({ color }: { color: string }) => <Bell size={24} color={color} />,
           }}
         />
         <Tabs.Screen
@@ -66,4 +85,5 @@ export default function TabLayout() {
 
 const styles = StyleSheet.create({
   wrapper: { flex: 1 },
+  boot: { flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#eff6ff" },
 });

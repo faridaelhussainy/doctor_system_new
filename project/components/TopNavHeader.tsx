@@ -17,7 +17,8 @@ import {
   UserCircle,
   Settings,
   Search,
-  Bell
+  Bell,
+  Wallet,
 } from "lucide-react-native";
 import { useUser } from "@/contexts/user-context";
 
@@ -25,8 +26,8 @@ const tabs = [
   { path: "/", label: "Dashboard", Icon: LayoutDashboard },
   { path: "/patients", label: "Patients", Icon: FileText },
   { path: "/appointments", label: "Appointments", Icon: Calendar },
+  { path: "/finance", label: "Finance", Icon: Wallet },
   { path: "/ai-assistant", label: "AI Assistant", Icon: Bot },
-  { path: "/alerts", label: "Alerts", Icon: Bell },
   { path: "/profile", label: "Profile", Icon: UserCircle },
 ] as const;
 

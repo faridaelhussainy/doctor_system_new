@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, ForeignKey, DateTime, JSON, Enum as SQLEnum
+from sqlalchemy import Column, Integer, String, Float, Boolean, ForeignKey, DateTime, JSON, Text, Enum as SQLEnum
 from sqlalchemy.orm import relationship
 from database import Base
 import datetime
@@ -40,6 +40,9 @@ class Patient(Base):
     appointments = relationship("Appointment", back_populates="patient")
     visits = relationship("Visit", back_populates="patient")
     reports = relationship("LabReport", back_populates="patient")
+    prescriptions = relationship("PrescriptionRecord", back_populates="patient")
+    consultation_reports = relationship("ConsultationReport", back_populates="patient")
+    medical_extractions = relationship("MedicalReportExtraction", back_populates="patient")
     alerts = relationship("Alert", back_populates="patient")
 
 class Appointment(Base):
@@ -54,8 +57,25 @@ class Appointment(Base):
     status = Column(SQLEnum(AppointmentStatus))
     checkInStatus = Column(String, nullable=True)
     doctorId = Column(String)
+    consultationFee = Column(Float, default=0.0)
+    amountPaid = Column(Float, default=0.0)
+    paymentStatus = Column(String, default="pending")  # pending | partial | paid
+    currency = Column(String, default="EGP")
 
     patient = relationship("Patient", back_populates="appointments")
+    expenses = relationship("AppointmentExpense", back_populates="appointment")
+
+
+class AppointmentExpense(Base):
+    __tablename__ = "appointment_expenses"
+
+    id = Column(String, primary_key=True, index=True)
+    appointmentId = Column(String, ForeignKey("appointments.id"), index=True)
+    description = Column(String)
+    amount = Column(Float, default=0.0)
+    category = Column(String, nullable=True)  # lab, supplies, other
+
+    appointment = relationship("Appointment", back_populates="expenses")
 
 class Visit(Base):
     __tablename__ = "visits"
@@ -86,6 +106,81 @@ class LabReport(Base):
     attachmentUrl = Column(String, nullable=True)
 
     patient = relationship("Patient", back_populates="reports")
+
+
+class PrescriptionRecord(Base):
+    __tablename__ = "prescriptions"
+
+    id = Column(String, primary_key=True, index=True)
+    patientId = Column(String, ForeignKey("patients.id"), index=True)
+    doctorId = Column(String, nullable=True, index=True)
+    doctorName = Column(String, nullable=True)
+    bodyText = Column(Text)  # final editable prescription saved by doctor
+    transcriptText = Column(Text, nullable=True)  # raw voice-to-text output
+    medications = Column(JSON, default=[])
+    notes = Column(Text, nullable=True)
+    instructions = Column(Text, nullable=True)
+    createdAt = Column(DateTime, default=datetime.datetime.utcnow)
+
+    patient = relationship("Patient", back_populates="prescriptions")
+
+
+class ConsultationReport(Base):
+    __tablename__ = "consultation_reports"
+
+    id = Column(String, primary_key=True, index=True)
+    patientId = Column(String, ForeignKey("patients.id"), index=True)
+    doctorId = Column(String, nullable=True, index=True)
+    doctorName = Column(String, nullable=True)
+    transcript = Column(Text, nullable=True)
+    reportJson = Column(JSON, nullable=True)  # structured consultation output
+    createdAt = Column(DateTime, default=datetime.datetime.utcnow)
+
+    patient = relationship("Patient", back_populates="consultation_reports")
+
+
+class MedicalReportExtraction(Base):
+    """Full OCR + structured parse of a lab/medical report (ML-ready JSON + normalized rows)."""
+    __tablename__ = "medical_report_extractions"
+
+    id = Column(String, primary_key=True, index=True)
+    patientId = Column(String, ForeignKey("patients.id"), nullable=True, index=True)
+    patientNameExtracted = Column(String, nullable=True)
+    patientMatchScore = Column(Float, nullable=True)  # 0–1 when auto-matched to DB patient
+    sourceFilename = Column(String, nullable=True)
+    sourceMime = Column(String, default="application/octet-stream")
+    rawTextFull = Column(Text, nullable=True)
+    structuredJson = Column(JSON, nullable=True)  # complete pipeline output for ML / downstream AI
+    ocrQualityScore = Column(Float, nullable=True)
+    reportDate = Column(String, nullable=True)
+    facilityName = Column(String, nullable=True)
+    additionalNotes = Column(Text, nullable=True)
+    extractionVersion = Column(String, default="1.0")
+    createdAt = Column(DateTime, default=datetime.datetime.utcnow)
+
+    patient = relationship("Patient", back_populates="medical_extractions")
+    test_lines = relationship("MedicalReportTestLine", back_populates="extraction", cascade="all, delete-orphan")
+
+
+class MedicalReportTestLine(Base):
+    """One analyte / line item from a report (normalized for analytics & ML)."""
+    __tablename__ = "medical_report_test_lines"
+
+    id = Column(String, primary_key=True, index=True)
+    extractionId = Column(String, ForeignKey("medical_report_extractions.id"), index=True)
+    lineIndex = Column(Integer, default=0)
+    testName = Column(String)
+    valueText = Column(String, nullable=True)
+    valueNumeric = Column(Float, nullable=True)
+    unit = Column(String, nullable=True)
+    referenceRangeText = Column(String, nullable=True)
+    refLow = Column(Float, nullable=True)
+    refHigh = Column(Float, nullable=True)
+    statusFlag = Column(String, nullable=True)  # Normal | High | Low | Abnormal | Unknown
+    sectionName = Column(String, nullable=True)
+    rawLineContext = Column(String, nullable=True)
+
+    extraction = relationship("MedicalReportExtraction", back_populates="test_lines")
 
 class Alert(Base):
     __tablename__ = "alerts"

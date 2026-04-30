@@ -4,17 +4,30 @@ os.environ["FLAGS_enable_onednn"] = "0"
 import re
 import base64
 import io
+import sys
 from PIL import Image
 import numpy as np
+
+# Windows consoles often use cp1252; emoji in print() would crash the process before the server binds.
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 # Try to import PaddleOCR, but provide fallback if not available
 try:
     from paddleocr import PaddleOCR
     PADDLEOCR_AVAILABLE = True
-    print("✅ PaddleOCR is available")
+    print("[OK] PaddleOCR is available")
 except ImportError:
     PADDLEOCR_AVAILABLE = False
-    print("⚠️ PaddleOCR not available - using fallback text extraction")
+    print("[WARN] PaddleOCR not available - using fallback text extraction")
 
 def clean_line(line: str) -> str:
     """Clean and normalize a text line"""
@@ -183,132 +196,7 @@ def process_ocr_image(image_data: bytes):
         for i, line in enumerate(lines):
             print(f"Line {i+1}: '{line}'")
         
-        # Extract patient information
-        patient_name = extract_patient_name(lines)
-        
-        # Extract additional patient information
-        def extract_patient_info(lines):
-            patient_info = {
-                'name': patient_name,
-                'id': None,
-                'age': None,
-                'gender': None,
-                'date': None
-            }
-            
-            print("🔍 Extracting additional patient information...")
-            
-            for line in lines[:25]:  # Check more lines for demographics
-                line_lower = line.lower()
-                line_clean = line.strip()
-                
-                # Extract Patient ID - Enhanced patterns
-                if ('patient no' in line_lower or 'patient number' in line_lower or 'رقم المريض' in line or
-                    'patientno.' in line_lower or 'patient id' in line_lower):
-                    # Look for ID in this line or next few lines
-                    id_match = re.search(r'[Pp]atient\s*[Nn]o[.:]?\s*(\w+[-]?\w*)', line)
-                    if id_match:
-                        patient_info['id'] = id_match.group(1).strip()
-                        print(f"✅ Extracted Patient ID from same line: {patient_info['id']}")
-                    else:
-                        # Look in next few lines after "Patient No." or "PatientNo."
-                        current_idx = lines.index(line_clean)
-                        for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
-                            next_line = lines[j].strip()
-                            if re.match(r'^\w+[-]?\w*$', next_line):  # Pattern like "12159794-15"
-                                patient_info['id'] = next_line
-                                print(f"✅ Extracted Patient ID from next line: {patient_info['id']}")
-                                break
-                
-                # Extract Age - Enhanced patterns
-                if ('age' in line_lower or 'عمر' in line):
-                    age_match = re.search(r'[Aa]ge[.:]?\s*(\d+)\s*[Yy]?', line)
-                    if age_match:
-                        patient_info['age'] = age_match.group(1) + "Y"
-                        print(f"✅ Extracted Age from same line: {patient_info['age']}")
-                    else:
-                        # Look in next few lines after "Age"
-                        current_idx = lines.index(line_clean) if line_clean in lines else -1
-                        if current_idx >= 0:
-                            for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
-                                next_line = lines[j].strip()
-                                age_match = re.search(r'^(\d+)\s*[Yy]?$', next_line)
-                                if age_match:
-                                    patient_info['age'] = age_match.group(1) + "Y"
-                                    print(f"✅ Extracted Age from next line: {patient_info['age']}")
-                                    break
-                
-                # Extract Gender - Enhanced patterns  
-                if ('sex' in line_lower or 'gender' in line_lower or 'جنس' in line):
-                    gender_match = re.search(r'[Ss]ex[.:]?\s*([MFmf]|Male|Female|male|female)', line)
-                    if gender_match:
-                        gender_raw = gender_match.group(1).lower()
-                        patient_info['gender'] = "Male" if gender_raw in ['m', 'male'] else "Female"
-                        print(f"✅ Extracted Gender from same line: {patient_info['gender']}")
-                    else:
-                        # Look in next few lines after "Sex"
-                        current_idx = lines.index(line_clean) if line_clean in lines else -1
-                        if current_idx >= 0:
-                            for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
-                                next_line = lines[j].strip().lower()
-                                if next_line in ['male', 'female', 'm', 'f']:
-                                    patient_info['gender'] = "Male" if next_line in ['male', 'm'] else "Female"
-                                    print(f"✅ Extracted Gender from next line: {patient_info['gender']}")
-                                    break
-                
-                # Extract Date - Enhanced patterns
-                if ('date' in line_lower or 'تاريخ' in line):
-                    date_match = re.search(r'[Dd]ate[.:]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})', line)
-                    if date_match:
-                        patient_info['date'] = date_match.group(1)
-                        print(f"✅ Extracted Date: {patient_info['date']}")
-            
-            # Additional pass: Look for standalone demographic values
-            print("🔍 Additional pass: Looking for standalone demographic values...")
-            for i, line in enumerate(lines[:25]):
-                line_clean = line.strip()
-                
-                # Look for age patterns like "20Y" standalone
-                if (not patient_info['age'] and 
-                    re.match(r'^\d{1,3}[Yy]$', line_clean) and 
-                    int(line_clean[:-1]) <= 120):  # Reasonable age limit
-                    patient_info['age'] = line_clean.upper()
-                    print(f"✅ Found standalone age: {patient_info['age']}")
-                
-                # Look for gender patterns
-                if (not patient_info['gender'] and 
-                    line_clean.lower() in ['male', 'female']):
-                    patient_info['gender'] = line_clean.title()
-                    print(f"✅ Found standalone gender: {patient_info['gender']}")
-                
-                # Look for patient ID patterns like "12159794-15"
-                if (not patient_info['id'] and 
-                    re.match(r'^\d{6,}-\d{1,3}$', line_clean)):
-                    patient_info['id'] = line_clean
-                    print(f"✅ Found standalone patient ID: {patient_info['id']}")
-            
-            return patient_info
-        
-        patient_info = extract_patient_info(lines)
-        
-        # Parse lab test data
-        general_tests, differential_counts = parse_tables(lines)
-        
-        print(f"❌ No general tests found." if not general_tests else f"✅ Found {len(general_tests)} general tests")
-        print(f"❌ No differential counts found." if not differential_counts else f"✅ Found {len(differential_counts)} differential counts")
-        
-        return {
-            "patient_name": patient_info['name'] or "Not Found",
-            "patient_id": patient_info['id'],
-            "patient_age": patient_info['age'],
-            "patient_gender": patient_info['gender'],
-            "test_date": patient_info['date'],
-            "general_tests": general_tests,
-            "differential_counts": differential_counts,
-            "ocr_lines": lines,
-            "processing_steps": preprocess_result["processing_steps"],
-            "quality_score": preprocess_result['quality_score']
-        }
+        return assemble_lab_pipeline_result(lines, preprocess_result, source_label="image")
         
     except Exception as e:
         print(f"❌ Error processing image: {e}")
@@ -319,7 +207,9 @@ def process_ocr_image(image_data: bytes):
             "differential_counts": [],
             "ocr_lines": [],
             "processing_steps": ["Error occurred"],
-            "quality_score": 0
+            "quality_score": 0,
+            "structured": None,
+            "source": "image_error",
         }
 
 def preprocess_image(image):
@@ -648,6 +538,159 @@ def extract_patient_name(lines):
     
     print("❌ No patient name found in any lines - patient name field may be empty or unrecognizable")
     return "Patient Name Not Found"
+
+
+def extract_patient_demographics(lines):
+    """Demographics from OCR lines (shared by image + PDF + text pipelines)."""
+    patient_name = extract_patient_name(lines)
+    patient_info = {
+        "name": patient_name,
+        "id": None,
+        "age": None,
+        "gender": None,
+        "date": None,
+    }
+
+    print("🔍 Extracting additional patient information...")
+
+    for line in lines[:25]:
+        line_lower = line.lower()
+        line_clean = line.strip()
+
+        if (
+            "patient no" in line_lower
+            or "patient number" in line_lower
+            or "رقم المريض" in line
+            or "patientno." in line_lower
+            or "patient id" in line_lower
+        ):
+            id_match = re.search(r"[Pp]atient\s*[Nn]o[.:]?\s*(\w+[-]?\w*)", line)
+            if id_match:
+                patient_info["id"] = id_match.group(1).strip()
+                print(f"✅ Extracted Patient ID from same line: {patient_info['id']}")
+            else:
+                try:
+                    current_idx = lines.index(line_clean)
+                except ValueError:
+                    current_idx = -1
+                if current_idx >= 0:
+                    for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
+                        next_line = lines[j].strip()
+                        if re.match(r"^\w+[-]?\w*$", next_line):
+                            patient_info["id"] = next_line
+                            print(f"✅ Extracted Patient ID from next line: {patient_info['id']}")
+                            break
+
+        if "age" in line_lower or "عمر" in line:
+            age_match = re.search(r"[Aa]ge[.:]?\s*(\d+)\s*[Yy]?", line)
+            if age_match:
+                patient_info["age"] = age_match.group(1) + "Y"
+                print(f"✅ Extracted Age from same line: {patient_info['age']}")
+            else:
+                try:
+                    current_idx = lines.index(line_clean) if line_clean in lines else -1
+                except ValueError:
+                    current_idx = -1
+                if current_idx >= 0:
+                    for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
+                        next_line = lines[j].strip()
+                        age_match = re.search(r"^(\d+)\s*[Yy]?$", next_line)
+                        if age_match:
+                            patient_info["age"] = age_match.group(1) + "Y"
+                            print(f"✅ Extracted Age from next line: {patient_info['age']}")
+                            break
+
+        if "sex" in line_lower or "gender" in line_lower or "جنس" in line:
+            gender_match = re.search(
+                r"[Ss]ex[.:]?\s*([MFmf]|Male|Female|male|female)", line
+            )
+            if gender_match:
+                gender_raw = gender_match.group(1).lower()
+                patient_info["gender"] = (
+                    "Male" if gender_raw in ["m", "male"] else "Female"
+                )
+                print(f"✅ Extracted Gender from same line: {patient_info['gender']}")
+            else:
+                try:
+                    current_idx = lines.index(line_clean) if line_clean in lines else -1
+                except ValueError:
+                    current_idx = -1
+                if current_idx >= 0:
+                    for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
+                        next_line = lines[j].strip().lower()
+                        if next_line in ["male", "female", "m", "f"]:
+                            patient_info["gender"] = (
+                                "Male" if next_line in ["male", "m"] else "Female"
+                            )
+                            print(
+                                f"✅ Extracted Gender from next line: {patient_info['gender']}"
+                            )
+                            break
+
+        if "date" in line_lower or "تاريخ" in line:
+            date_match = re.search(
+                r"[Dd]ate[.:]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", line
+            )
+            if date_match:
+                patient_info["date"] = date_match.group(1)
+                print(f"✅ Extracted Date: {patient_info['date']}")
+
+    print("🔍 Additional pass: Looking for standalone demographic values...")
+    for line in lines[:25]:
+        line_clean = line.strip()
+        if (
+            not patient_info["age"]
+            and re.match(r"^\d{1,3}[Yy]$", line_clean)
+            and int(line_clean[:-1]) <= 120
+        ):
+            patient_info["age"] = line_clean.upper()
+            print(f"✅ Found standalone age: {patient_info['age']}")
+        if not patient_info["gender"] and line_clean.lower() in ["male", "female"]:
+            patient_info["gender"] = line_clean.title()
+            print(f"✅ Found standalone gender: {patient_info['gender']}")
+        if not patient_info["id"] and re.match(r"^\d{6,}-\d{1,3}$", line_clean):
+            patient_info["id"] = line_clean
+            print(f"✅ Found standalone patient ID: {patient_info['id']}")
+
+    return patient_info
+
+
+def assemble_lab_pipeline_result(lines, preprocess_result, source_label: str = "image"):
+    """Build the standard OCR response dict + ML structured payload."""
+    from medical_structured import build_ml_ready_payload
+
+    patient_info = extract_patient_demographics(lines)
+    general_tests, differential_counts = parse_tables(lines)
+    print(
+        "❌ No general tests found."
+        if not general_tests
+        else f"✅ Found {len(general_tests)} general tests"
+    )
+    print(
+        "❌ No differential counts found."
+        if not differential_counts
+        else f"✅ Found {len(differential_counts)} differential counts"
+    )
+    out = {
+        "patient_name": patient_info["name"] or "Not Found",
+        "patient_id": patient_info["id"],
+        "patient_age": patient_info["age"],
+        "patient_gender": patient_info["gender"],
+        "test_date": patient_info["date"],
+        "general_tests": general_tests,
+        "differential_counts": differential_counts,
+        "ocr_lines": lines,
+        "processing_steps": (preprocess_result or {}).get("processing_steps", []),
+        "quality_score": (preprocess_result or {}).get("quality_score", 50),
+        "source": source_label,
+    }
+    try:
+        out["structured"] = build_ml_ready_payload(out)
+    except Exception as e:
+        print(f"⚠️ structured payload failed: {e}")
+        out["structured"] = None
+    return out
+
 
 def clean_and_format_name(name: str) -> str:
     """Clean and format extracted patient name"""
@@ -1223,6 +1266,117 @@ def parse_tables(lines):
         
         return multiline_tests
 
+    def parse_coagulation_profile(lines):
+        """
+        Parse coagulation profile layouts where rows are:
+        Test Name -> Value -> Unit -> Ref low/high (possibly split).
+        """
+        coag_tests = []
+        known_coag_names = [
+            "patient time",
+            "control time",
+            "patient concentration",
+            "inr",
+            "ratio",
+            "prothrombin time",
+            "prothrombin concentration",
+            "pt",
+            "aptt",
+            "ptt",
+            "fibrinogen",
+            "d-dimer",
+        ]
+        unit_candidates = {
+            "second", "seconds", "sec", "%", "ratio", "s"
+        }
+
+        def is_coag_name(text: str) -> bool:
+            t = text.strip().lower()
+            if not t:
+                return False
+            if t in skip_headers:
+                return False
+            return any(name == t or name in t for name in known_coag_names)
+
+        # Focus near coagulation section if present
+        section_start = 0
+        for i, raw in enumerate(lines):
+            if "coagulation" in raw.lower() or "prothrombin" in raw.lower():
+                section_start = max(0, i - 5)
+                break
+        section_lines = lines[section_start:]
+        print(f"🔍 Coag parser scanning {len(section_lines)} lines from section start {section_start+1}")
+
+        i = 0
+        while i < len(section_lines):
+            raw_name = section_lines[i].strip()
+            low_name = raw_name.lower()
+            if not is_coag_name(raw_name):
+                i += 1
+                continue
+
+            # Skip section/group headers that are not test rows
+            if low_name in {"coagulation profile", "prothrombin time"}:
+                i += 1
+                continue
+
+            value = ""
+            unit = ""
+            ref_range = ""
+
+            lookahead = section_lines[i + 1 : i + 8]
+            num_hits = []
+            for cand in lookahead:
+                c = cand.strip()
+                c_low = c.lower()
+                if not c:
+                    continue
+                if is_coag_name(c):
+                    break
+
+                # Inline range like "12 - 16"
+                m_range = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", c)
+                if m_range and not ref_range:
+                    ref_range = f"{m_range.group(1)} - {m_range.group(2)}"
+                    continue
+
+                # Numeric token
+                if is_number(c):
+                    num_hits.append(c.replace(",", "."))
+                    if not value:
+                        value = c.replace(",", ".")
+                    continue
+
+                # Likely unit
+                if (c_low in unit_candidates or c_low in LAB_UNITS) and not unit:
+                    unit = c
+                    continue
+
+            # Build ref from split low/high if needed
+            if not ref_range and len(num_hits) >= 3:
+                # first numeric is value, next two are likely ref low/high
+                ref_range = f"{num_hits[1]} - {num_hits[2]}"
+            elif not ref_range and len(num_hits) == 2:
+                # common for INR rows: value then a single boundary, keep boundary text
+                ref_range = num_hits[1]
+
+            if value:
+                entry = {
+                    "name": raw_name,
+                    "value": fix_common_ocr_errors(value),
+                    "unit": fix_common_ocr_errors(unit) if unit else "",
+                    "reference_range": ref_range,
+                    "status": get_status(value, ref_range) if ref_range else "Normal",
+                }
+                coag_tests.append(entry)
+                general_tests.append(entry)
+                print(
+                    f"✅ Added coag test: {entry['name']} = {entry['value']} {entry['unit']} (ref: {entry['reference_range']})"
+                )
+            i += 1
+
+        return coag_tests
+
     # ENHANCED: Parse tabular chemistry data where values are on separate lines
     def parse_chemistry_table(lines):
         """Parse chemistry lab data in tabular format"""
@@ -1471,6 +1625,10 @@ def parse_tables(lines):
     # THIRD: Try chemistry table parsing
     print("🔍 Trying chemistry table parsing...")
     chemistry_results = parse_chemistry_table(lines)
+
+    # THIRD-B: Try dedicated coagulation profile parsing
+    print("🔍 Trying coagulation profile parsing...")
+    coag_results = parse_coagulation_profile(lines)
     
     # FOURTH: Try multi-line parsing if we still don't have enough real lab tests
     # Count only actual lab tests (not dates, ages, etc.)
@@ -1509,3 +1667,60 @@ def parse_tables(lines):
     
     print(f"📊 Parsing complete: {len(general_tests)} general tests, {len(differential_counts)} differential counts")
     return general_tests, differential_counts
+
+
+def process_medical_document(
+    file_bytes: bytes, filename: str = "", content_type: str = ""
+):
+    """
+    Images → Paddle OCR pipeline. PDFs → PyMuPDF text layer if rich, else rasterize + OCR per page.
+    Requires PyMuPDF for PDF: pip install pymupdf
+    """
+    from document_loader import (
+        sniff_kind,
+        extract_pdf_text,
+        render_pdf_pages_to_png_bytes,
+        is_probably_digital_pdf,
+    )
+
+    kind = sniff_kind(filename, content_type)
+    if kind != "pdf":
+        return process_ocr_image(file_bytes)
+
+    text = extract_pdf_text(file_bytes)
+    if is_probably_digital_pdf(text):
+        lines = [clean_line(l) for l in text.splitlines() if l.strip()]
+        pr = {"processing_steps": ["pdf_embedded_text"], "quality_score": 92.0}
+        res = assemble_lab_pipeline_result(lines, pr, source_label="pdf_text")
+        ntests = len(res.get("general_tests") or []) + len(
+            res.get("differential_counts") or []
+        )
+        if ntests >= 2:
+            return res
+
+    pages = render_pdf_pages_to_png_bytes(file_bytes)
+    if not pages:
+        return {
+            "error": "PDF could not be processed. Install PyMuPDF: pip install pymupdf",
+            "patient_name": "Error",
+            "general_tests": [],
+            "differential_counts": [],
+            "ocr_lines": [],
+            "processing_steps": [],
+            "quality_score": 0,
+            "structured": None,
+            "source": "pdf_error",
+        }
+
+    merged_lines: list = []
+    scores: list = []
+    for png in pages:
+        part = process_ocr_image(png)
+        merged_lines.extend(part.get("ocr_lines") or [])
+        scores.append(float(part.get("quality_score") or 50))
+    avg_q = sum(scores) / len(scores) if scores else 50.0
+    pr = {
+        "processing_steps": [f"pdf_raster_ocr_{len(pages)}_pages"],
+        "quality_score": avg_q,
+    }
+    return assemble_lab_pipeline_result(merged_lines, pr, source_label="pdf_ocr")

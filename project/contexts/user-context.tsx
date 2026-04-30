@@ -6,6 +6,7 @@ export const [UserProvider, useUser] = createContextHook(() => {
   const [role, setRole] = useState<UserRole>('doctor');
   const [userId, setUserId] = useState('d1');
   const [userName, setUserName] = useState('Dr. Ahmed Hassan');
+  const [identifier, setIdentifier] = useState('');
 
   return {
     role,
@@ -13,6 +14,8 @@ export const [UserProvider, useUser] = createContextHook(() => {
     userId,
     setUserId,
     userName,
-    setUserName
+    setUserName,
+    identifier,
+    setIdentifier,
   };
 });

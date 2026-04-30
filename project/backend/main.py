@@ -1,15 +1,18 @@
-from fastapi import FastAPI, File, UploadFile, Depends, HTTPException, Request
+from fastapi import FastAPI, File, UploadFile, Depends, HTTPException, Request, Query, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
 import crud, models, schemas
 from database import SessionLocal, engine
 import logging
 from ai_service import AIService
 from paddle_ocr_service import PaddleOCRService
+from whisper_service import WhisperService, extract_consultation_report
 import datetime
 import uuid
+from seed_demo import seed_demo_if_empty
+from migrate_finance import migrate_finance_schema
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -19,6 +22,7 @@ logger = logging.getLogger(__name__)
 try:
     print("Connecting to database...")
     models.Base.metadata.create_all(bind=engine)
+    migrate_finance_schema(engine)
     print("Database tables verified/created successfully.")
 except Exception as e:
     print(f"Warning: Database connection failed: {e}")
@@ -66,6 +70,34 @@ def get_db():
     finally:
         db.close()
 
+@app.on_event("startup")
+def startup_seed_demo():
+    """Populate SQLite with demo patients/appointments when the DB is empty."""
+    db = SessionLocal()
+    try:
+        seed_demo_if_empty(db)
+    except Exception as e:
+        logger.warning("Demo seed skipped: %s", e)
+    finally:
+        db.close()
+
+
+@app.get("/health")
+def health_check():
+    """Lightweight check for the mobile app / load balancers."""
+    db = SessionLocal()
+    try:
+        db.query(models.Patient).limit(1).all()
+        return {"ok": True, "database": "connected"}
+    except Exception as e:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "database": "error", "detail": str(e)},
+        )
+    finally:
+        db.close()
+
+
 @app.get("/")
 def read_root():
     return {"message": "Welcome to the Doctor System API"}
@@ -82,12 +114,128 @@ def create_patient(patient: schemas.PatientCreate, db: Session = Depends(get_db)
 def read_patients(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     return crud.get_patients(db, skip=skip, limit=limit)
 
+
+@app.get("/patients/{patient_id}/finance", response_model=schemas.PatientFinanceSummary)
+def read_patient_finance(patient_id: str, db: Session = Depends(get_db)):
+    summary = crud.get_patient_finance(db, patient_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    return summary
+
+
 @app.get("/patients/{patient_id}", response_model=schemas.Patient)
 def read_patient(patient_id: str, db: Session = Depends(get_db)):
     db_patient = crud.get_patient(db, patient_id=patient_id)
     if db_patient is None:
         raise HTTPException(status_code=404, detail="Patient not found")
     return db_patient
+
+
+@app.get("/patients/{patient_id}/prescriptions", response_model=List[schemas.Prescription])
+def read_prescriptions(patient_id: str, db: Session = Depends(get_db)):
+    if not crud.get_patient(db, patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+    rows = crud.list_prescriptions(db, patient_id)
+    return [schemas.Prescription.model_validate(x) for x in rows]
+
+
+@app.post("/patients/{patient_id}/prescriptions", response_model=schemas.Prescription)
+def create_prescription(patient_id: str, body: schemas.PrescriptionCreate, db: Session = Depends(get_db)):
+    if not crud.get_patient(db, patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+    row = crud.create_prescription(db, patient_id, body)
+    return schemas.Prescription.model_validate(row)
+
+
+@app.post("/speech/transcribe-prescription", response_model=schemas.SpeechTranscriptionResult)
+async def transcribe_prescription(file: UploadFile = File(...)):
+    if not file:
+        raise HTTPException(status_code=400, detail="No audio file uploaded")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded audio is empty")
+    try:
+        parsed = WhisperService.transcribe_prescription_audio(raw, filename=file.filename or "audio.m4a")
+        return schemas.SpeechTranscriptionResult.model_validate(parsed)
+    except RuntimeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.error("Whisper transcription failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Transcription failed")
+
+
+@app.post("/consultations/transcribe-and-extract", response_model=schemas.ConsultationTranscriptionResult)
+async def transcribe_and_extract_consultation(file: UploadFile = File(...)):
+    if not file:
+        raise HTTPException(status_code=400, detail="No audio file uploaded")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded audio is empty")
+    try:
+        transcript = WhisperService.transcribe_audio_text(raw, filename=file.filename or "consultation.m4a")
+        parsed = extract_consultation_report(transcript)
+        return schemas.ConsultationTranscriptionResult.model_validate(parsed)
+    except RuntimeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.error("Consultation transcription failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Consultation transcription failed")
+
+
+@app.post("/consultations/transcribe-live", response_model=schemas.ConsultationTranscriptionResult)
+async def transcribe_and_extract_consultation_live(request: Request):
+    """
+    Live consultation transcription endpoint.
+    Expects raw audio bytes in request body (not multipart file upload).
+    """
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Live audio payload is empty")
+    filename = request.headers.get("x-audio-name", "consultation-live.m4a")
+    try:
+        transcript = WhisperService.transcribe_audio_text(raw, filename=filename)
+        parsed = extract_consultation_report(transcript)
+        return schemas.ConsultationTranscriptionResult.model_validate(parsed)
+    except RuntimeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.error("Consultation live transcription failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Consultation live transcription failed")
+
+
+@app.post("/patients/{patient_id}/consultation-reports", response_model=schemas.ConsultationReportRead)
+def create_consultation_report(patient_id: str, body: schemas.ConsultationReportCreate, db: Session = Depends(get_db)):
+    if not crud.get_patient(db, patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+    row = crud.create_consultation_report(db, patient_id, body)
+    return schemas.ConsultationReportRead(
+        id=row.id,
+        patientId=row.patientId,
+        doctorId=row.doctorId,
+        doctorName=row.doctorName,
+        transcript=row.transcript,
+        report=row.reportJson or {},
+        createdAt=row.createdAt,
+    )
+
+
+@app.get("/patients/{patient_id}/consultation-reports", response_model=List[schemas.ConsultationReportRead])
+def read_consultation_reports(patient_id: str, db: Session = Depends(get_db)):
+    if not crud.get_patient(db, patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+    rows = crud.list_consultation_reports(db, patient_id)
+    return [
+        schemas.ConsultationReportRead(
+            id=r.id,
+            patientId=r.patientId,
+            doctorId=r.doctorId,
+            doctorName=r.doctorName,
+            transcript=r.transcript,
+            report=r.reportJson or {},
+            createdAt=r.createdAt,
+        )
+        for r in rows
+    ]
 
 # Appointments
 @app.get("/appointments/", response_model=List[schemas.Appointment])
@@ -98,9 +246,62 @@ def read_appointments(skip: int = 0, limit: int = 100, db: Session = Depends(get
 def create_appointment(appointment: schemas.AppointmentCreate, db: Session = Depends(get_db)):
     return crud.create_appointment(db=db, appointment=appointment)
 
+
+@app.patch("/appointments/{appointment_id}", response_model=schemas.Appointment)
+def patch_appointment_finance(
+    appointment_id: str,
+    patch: schemas.AppointmentFinancePatch,
+    db: Session = Depends(get_db),
+):
+    a = crud.update_appointment_finance(db, appointment_id, patch)
+    if a is None:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+    return a
+
+
+@app.get("/appointments/{appointment_id}/expenses", response_model=List[schemas.AppointmentExpense])
+def list_appointment_expenses(appointment_id: str, db: Session = Depends(get_db)):
+    return crud.list_expenses_for_appointment(db, appointment_id)
+
+
+@app.post("/appointments/{appointment_id}/expenses", response_model=schemas.AppointmentExpense)
+def add_appointment_expense(
+    appointment_id: str,
+    body: schemas.AppointmentExpenseCreate,
+    db: Session = Depends(get_db),
+):
+    appt = db.query(models.Appointment).filter(models.Appointment.id == appointment_id).first()
+    if appt is None:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+    return crud.create_appointment_expense(db, appointment_id, body)
+
+
+@app.delete("/appointment-expenses/{expense_id}")
+def remove_appointment_expense(expense_id: str, db: Session = Depends(get_db)):
+    if not crud.delete_appointment_expense(db, expense_id):
+        raise HTTPException(status_code=404, detail="Expense not found")
+    return {"ok": True}
+
+
+@app.get("/finance/overview", response_model=schemas.FinanceOverview)
+def finance_overview(doctor_id: str = Query(..., description="Doctor user id, e.g. d1"), db: Session = Depends(get_db)):
+    return crud.get_finance_overview(db, doctor_id)
+
+
+@app.get("/finance/clinic-overview", response_model=schemas.FinanceOverview)
+def finance_clinic_overview(db: Session = Depends(get_db)):
+    """Full-clinic financial summary (receptionist)."""
+    return crud.get_finance_clinic_overview(db)
+
+
 # Visits
 @app.get("/visits/", response_model=List[schemas.Visit])
-def read_visits(patient_id: str = None, skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+def read_visits(
+    patient_id: Optional[str] = Query(default=None),
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
     return crud.get_visits(db, patient_id=patient_id, skip=skip, limit=limit)
 
 @app.post("/visits/", response_model=schemas.Visit)
@@ -109,12 +310,92 @@ def create_visit(visit: schemas.VisitCreate, db: Session = Depends(get_db)):
 
 # Lab Reports
 @app.get("/lab-reports/", response_model=List[schemas.LabReport])
-def read_lab_reports(patient_id: str = None, skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+def read_lab_reports(
+    patient_id: Optional[str] = Query(default=None),
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
     return crud.get_lab_reports(db, patient_id=patient_id, skip=skip, limit=limit)
 
 @app.post("/lab-reports/", response_model=schemas.LabReport)
 def create_lab_report(report: schemas.LabReportCreate, db: Session = Depends(get_db)):
     return crud.create_lab_report(db=db, report=report)
+
+
+# Structured medical report OCR (Paddle service + DB persistence)
+@app.get("/medical-reports/extract-and-store")
+async def medical_reports_extract_and_store_info():
+    """Browser GET returns instructions; actual upload is POST only."""
+    return {
+        "detail": "This endpoint requires POST with multipart form: file (required), patient_id (optional), auto_match_patient (optional).",
+        "try_it": "Open http://127.0.0.1:8000/docs → POST /medical-reports/extract-and-store → Try it out.",
+        "method": "POST",
+        "requires_paddle_ocr": "Start paddle_ocr_backend on port 8001 (or set PADDLE_OCR_BASE).",
+    }
+
+
+@app.post("/medical-reports/extract-and-store", response_model=schemas.MedicalReportExtractionRead)
+async def medical_reports_extract_and_store(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    auto_match_patient: bool = Form(True),
+    db: Session = Depends(get_db),
+):
+    """
+    Run full OCR + structured lab parse (image or PDF), then store under a patient.
+    If `patient_id` is omitted and `auto_match_patient` is true, fuzzy-match by extracted name (≥ 0.82).
+    """
+    body = await file.read()
+    fn = file.filename or "upload"
+    ct = file.content_type or "application/octet-stream"
+    ocr = PaddleOCRService.process_medical_document(body, filename=fn, content_type=ct)
+    if not ocr:
+        raise HTTPException(
+            status_code=503,
+            detail="OCR service unavailable. Start paddle_ocr_backend (port 8001) or set PADDLE_OCR_BASE.",
+        )
+    if ocr.get("error"):
+        raise HTTPException(status_code=422, detail=str(ocr.get("error")))
+
+    pid: Optional[str] = patient_id
+    match_score: Optional[float] = None
+    if pid:
+        if not crud.get_patient(db, pid):
+            raise HTTPException(status_code=404, detail="Patient not found")
+        match_score = 1.0
+    elif auto_match_patient:
+        p, r = crud.find_best_patient_match(db, ocr.get("patient_name"))
+        if p is not None:
+            pid = p.id
+            match_score = r
+
+    row = crud.create_medical_extraction_stored(db, pid, match_score, fn, ct, ocr)
+    full = crud.get_medical_extraction_by_id(db, row.id)
+    return schemas.MedicalReportExtractionRead.model_validate(full)
+
+
+@app.get(
+    "/patients/{patient_id}/medical-reports",
+    response_model=List[schemas.MedicalReportExtractionRead],
+)
+def list_patient_medical_reports(patient_id: str, db: Session = Depends(get_db)):
+    if not crud.get_patient(db, patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+    rows = crud.list_medical_extractions_for_patient(db, patient_id)
+    return [schemas.MedicalReportExtractionRead.model_validate(r) for r in rows]
+
+
+@app.get(
+    "/medical-reports/{extraction_id}",
+    response_model=schemas.MedicalReportExtractionRead,
+)
+def get_medical_report_extraction(extraction_id: str, db: Session = Depends(get_db)):
+    row = crud.get_medical_extraction_by_id(db, extraction_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Extraction not found")
+    return schemas.MedicalReportExtractionRead.model_validate(row)
+
 
 # Alerts
 @app.get("/alerts/", response_model=List[schemas.Alert])
@@ -145,8 +426,26 @@ async def scan_document(file: UploadFile = File(...), db: Session = Depends(get_
         
         if ocr_result:
             raw_text = "\n".join(ocr_result.get("ocr_lines", []))
-            external_structured = ocr_result.get("structured", {})
-            # Merge with general_tests if they exist (sometimes OCR service separates them)
+
+            # IMPORTANT: pass only analyte rows to AIService.
+            # Do NOT pass document-level metadata keys (schema_version, patient, etc.)
+            # otherwise they get misinterpreted as lab tests.
+            structured_payload = ocr_result.get("structured", {})
+            if isinstance(structured_payload, dict):
+                tests = structured_payload.get("tests", [])
+                if isinstance(tests, list):
+                    for row in tests:
+                        if not isinstance(row, dict):
+                            continue
+                        name = row.get("test_name") or row.get("name")
+                        if name:
+                            external_structured[str(name)] = {
+                                "value": row.get("value_text", row.get("value", "-")),
+                                "unit": row.get("unit", "-"),
+                                "reference_range": row.get("reference_range_text", row.get("reference_range", "-")) or "-",
+                            }
+
+            # Merge with legacy general_tests shape if present
             if "general_tests" in ocr_result:
                 for test in ocr_result["general_tests"]:
                     name = test.get("name")
@@ -174,7 +473,11 @@ async def scan_document(file: UploadFile = File(...), db: Session = Depends(get_
                 
             notification_data = schemas.AiNotificationCreate(
                 id=f"notif-{uuid.uuid4().hex[:8]}",
-                patientName=structured_data.get("Patient Name", "Unknown Patient"),
+                patientName=(
+                    structured_data.get("Patient Name")
+                    or ocr_result.get("patient_name")
+                    or "Unknown Patient"
+                ),
                 patientId="P-9921",
                 findings=findings_str,
                 risk=str(analysis.get("risk", "Unknown")),

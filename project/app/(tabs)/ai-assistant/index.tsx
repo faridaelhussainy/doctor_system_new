@@ -5,6 +5,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { Search, X, Check, Zap, RotateCcw, FileText, Bell, AlertTriangle } from "lucide-react-native";
 import { FontAwesome5 } from '@expo/vector-icons';
 import { scanDocumentWithPaddle, type ScanResult } from "@/services/ocr-service";
+import { apiFetch } from "@/services/api";
 
 type RiskLevel = 'High' | 'Medium' | 'Low';
 
@@ -35,12 +36,8 @@ export default function AiAssistantScreen() {
   // --- Persistence Integration ---
   const fetchNotifications = async () => {
     try {
-      const response = await fetch('http://127.0.0.1:8000/ai-notifications/');
-      if (response.ok) {
-        const data = await response.json();
-        // Limit to MAX_NOTIFICATIONS
-        setNotifications(data.slice(0, MAX_NOTIFICATIONS));
-      }
+      const data = await apiFetch<CDSSNotification[]>("/ai-notifications/");
+      setNotifications(data.slice(0, MAX_NOTIFICATIONS));
     } catch (error) {
       console.error("Failed to fetch notifications:", error);
     }

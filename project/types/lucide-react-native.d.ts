@@ -15,6 +15,7 @@ declare module 'lucide-react-native' {
   export const LayoutDashboard: LucideIcon;
   export const Users: LucideIcon;
   export const Calendar: LucideIcon;
+  export const CalendarClock: LucideIcon;
   export const Bell: LucideIcon;
   export const UserCircle: LucideIcon;
   export const Plus: LucideIcon;
@@ -52,4 +53,13 @@ declare module 'lucide-react-native' {
   export const Check: LucideIcon;
   export const Circle: LucideIcon;
   export const RotateCcw: LucideIcon;
+  export const Building2: LucideIcon;
+  export const UserRound: LucideIcon;
+  export const ClipboardList: LucideIcon;
+  export const ListOrdered: LucideIcon;
+  export const List: LucideIcon;
+  export const LayoutGrid: LucideIcon;
+  export const Lock: LucideIcon;
+  export const UserPlus: LucideIcon;
+  export const Wallet: LucideIcon;
 }

@@ -1,13 +1,34 @@
 import { StyleSheet, Text, View, ScrollView, TouchableOpacity, TextInput } from 'react-native';
 import { router } from 'expo-router';
 import { Search, User, ChevronRight } from 'lucide-react-native';
-import { patients } from '@/mocks/medical-data';
-import { useState, useMemo } from 'react';
-import { PatientStatus } from '@/types/medical';
+import { useEffect, useMemo, useState } from 'react';
+import type { PatientStatus, Patient } from '@/types/medical';
+import { apiFetch } from '@/services/api';
 
 export default function PatientsScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<PatientStatus | 'all'>('all');
+  const [patients, setPatients] = useState<Patient[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    setLoading(true);
+    apiFetch<Patient[]>('/patients/')
+      .then((data) => {
+        if (mounted) setPatients(data);
+      })
+      .catch((e) => {
+        console.error('Failed to load patients:', e);
+        if (mounted) setPatients([]);
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const filteredPatients = useMemo(() => {
     return patients.filter((patient) => {
@@ -110,7 +131,12 @@ export default function PatientsScreen() {
             <View style={styles.cardHeader}>
               <Text style={styles.cardTitle}>Patients</Text>
             </View>
-            {filteredPatients.length === 0 ? (
+            {loading ? (
+              <View style={styles.emptyState}>
+                <Text style={styles.emptyText}>Loading patients…</Text>
+                <Text style={styles.emptySubtext}>Connecting to backend</Text>
+              </View>
+            ) : filteredPatients.length === 0 ? (
               <View style={styles.emptyState}>
                 <User size={48} color="#cbd5e1" />
                 <Text style={styles.emptyText}>No patients found</Text>
