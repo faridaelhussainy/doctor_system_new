@@ -1,10 +1,29 @@
+from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
+
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
-from ocr_service import process_ocr_image, process_medical_document
+from ocr_service import process_ocr_image, process_medical_document, warmup_paddle_models
 import base64
-import io
 
-app = FastAPI()
+# One OCR job at a time — avoids RAM spikes / crashes on Windows when two scans overlap.
+_ocr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paddle-ocr")
+
+
+async def _run_ocr(fn, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_ocr_executor, fn, *args)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await _run_ocr(warmup_paddle_models)
+    yield
+    _ocr_executor.shutdown(wait=False)
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Allow CORS for frontend integration
 app.add_middleware(
@@ -46,8 +65,8 @@ async def ocr_endpoint(file: UploadFile = File(None), image_base64: str = Form(N
         if not image_data:
             return {"error": "Failed to read image data"}
         
-        print("Processing image with enhanced Arabic OCR...")
-        result = process_ocr_image(image_data)
+        print("Processing image with OCR pipeline...")
+        result = await _run_ocr(process_ocr_image, image_data)
         print(f"OCR processing completed. Result keys: {list(result.keys())}")
         
         # Add additional debugging info
@@ -84,7 +103,7 @@ async def medical_report_process(
         data = await file.read()
         fn = file.filename or ""
         ct = file.content_type or "application/octet-stream"
-        result = process_medical_document(data, filename=fn, content_type=ct)
+        result = await _run_ocr(process_medical_document, data, fn, ct)
         return result
     except Exception as e:
         print(f"medical-report error: {e}")
@@ -115,7 +134,7 @@ async def test_ocr():
         except FileNotFoundError:
             return {"error": f"Sample image not found: {sample_path}"}
         
-        result = process_ocr_image(image_data)
+        result = await _run_ocr(process_ocr_image, image_data)
         return result
         
     except Exception as e:

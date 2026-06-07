@@ -1,5 +1,5 @@
 import { Tabs, Redirect } from "expo-router";
-import { LayoutDashboard, FileText, Calendar, Bot, UserCircle, Wallet } from "lucide-react-native";
+import { LayoutDashboard, FileText, Calendar, UserCircle, Wallet } from "lucide-react-native";
 import React from "react";
 import { View, StyleSheet, ActivityIndicator } from "react-native";
 import TopNavHeader from "@/components/TopNavHeader";
@@ -67,8 +67,7 @@ export default function TabLayout() {
         <Tabs.Screen
           name="ai-assistant"
           options={{
-            title: "AI Assistant",
-            tabBarIcon: ({ color }: { color: string }) => <Bot size={24} color={color} />,
+            href: null,
           }}
         />
         <Tabs.Screen

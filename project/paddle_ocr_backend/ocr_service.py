@@ -42,35 +42,55 @@ def clean_line(line: str) -> str:
     
     return cleaned.strip()
 
+def _normalize_arabic_patient_name(text: str, *, reverse_word_order: bool = False) -> str:
+    """
+    Fix Paddle Arabic OCR for patient names:
+    - reverse character order within each token (دمحا → احمد)
+    - optional reverse word order for RTL multi-word lines (ديش ىماش دمح)
+    - apply common OCR character corrections
+    """
+    if not text or not re.search(r"[\u0600-\u06FF]", text):
+        return (text or "").strip()
+
+    words = text.strip().split()
+    if reverse_word_order and len(words) > 1:
+        words = list(reversed(words))
+
+    normalized: list[str] = []
+    for word in words:
+        if re.search(r"[\u0600-\u06FF]", word):
+            token = _fix_reversed_arabic_tokens(word)
+            token = fix_arabic_ocr_errors(token)
+            normalized.append(token)
+        else:
+            normalized.append(word)
+    return " ".join(normalized).strip()
+
+
+def _merge_arabic_name_lines(lines: list[str]) -> str:
+    """Merge 1–2 Arabic OCR name lines (Al Borg: first name on line 1, rest on line 2)."""
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0]
+
+    first, second = lines[0], lines[1]
+    first_words = first.split()
+    second_words = second.split()
+
+    if len(first_words) == 1 and len(second_words) >= 2:
+        # Line 2 often starts with a duplicate partial first name (حمد vs احمد)
+        tail_words = second_words[1:]
+        if tail_words:
+            return f"{first} {' '.join(tail_words)}".strip()
+    return max(lines, key=len)
+
+
 def fix_arabic_name_order(name: str) -> str:
-    """Fix Arabic name word order and OCR character errors"""
-    if not name or not re.search(r'[\u0600-\u06FF]', name):
+    """Normalize Arabic patient name from OCR (char reversal + token fixes)."""
+    if not name or not re.search(r"[\u0600-\u06FF]", name):
         return name
-    
-    # First, fix common Arabic OCR character errors
-    name = fix_severe_arabic_ocr_corruption(name)
-    
-    # Split name into words
-    words = name.strip().split()
-    
-    # If it's an Arabic name with multiple words, reverse the order
-    # Arabic names are typically: First Middle Last, but OCR might extract as Last Middle First
-    if len(words) > 1 and all(re.search(r'[\u0600-\u06FF]', word) for word in words):
-        # Check if this looks like a reversed name pattern
-        # Common indicators: if first word looks like a last name pattern
-        first_word = words[0]
-        
-        # If the first word ends with common Arabic last name patterns, it's likely reversed
-        if (len(first_word) > 3 and 
-            (first_word.endswith('للا') or first_word.endswith('ية') or 
-             first_word.endswith('ني') or first_word.endswith('لي') or
-             first_word.endswith('وي') or len(words) >= 3)):
-            # Reverse the word order
-            reversed_name = ' '.join(reversed(words))
-            print(f"🔄 Reversed Arabic name: '{name}' → '{reversed_name}'")
-            return reversed_name
-    
-    return name
+    return _normalize_arabic_patient_name(name, reverse_word_order=False)
 
 def fix_severe_arabic_ocr_corruption(text: str) -> str:
     """Fix severe Arabic OCR corruption where Arabic text appears as completely wrong characters"""
@@ -114,7 +134,7 @@ def fix_severe_arabic_ocr_corruption(text: str) -> str:
     # Check for partial matches in multi-word corruptions
     for corrupted, correct in severe_corruption_fixes.items():
         if corrupted in text_lower:
-            corrected_text = text.replace(text, correct)
+            corrected_text = text.replace(corrupted, correct)
             print(f"🔧 Partial SEVERE OCR corruption fixed: '{text}' → '{corrected_text}'")
             return corrected_text
     
@@ -149,13 +169,18 @@ def fix_arabic_ocr_errors(text: str) -> str:
         'ئربلا': 'البرنس',  # Alternative pattern
         'سيرف': 'شريف',   # Alternative pattern
         'برنس': 'البرنس',  # Missing ال
+        'شيد': 'سيد',
+        'شامي': 'سامي',
+        'شامى': 'سامي',
     }
     
     original_text = text
     
-    # Apply character-level corrections
+    # Apply token-level corrections (whole tokens only for multi-char keys)
     for wrong, correct in arabic_corrections.items():
-        if wrong in text:
+        if len(wrong) > 1:
+            text = re.sub(rf"(?<!\S){re.escape(wrong)}(?!\S)", correct, text)
+        elif wrong in text:
             text = text.replace(wrong, correct)
             print(f"🔧 Arabic OCR fix: '{wrong}' → '{correct}'")
     
@@ -167,6 +192,103 @@ def fix_arabic_ocr_errors(text: str) -> str:
         print(f"🔧 Arabic text corrected: '{original_text}' → '{text}'")
     
     return text
+
+def _fix_reversed_arabic_tokens(text: str) -> str:
+    """Paddle Arabic OCR often returns each word with reversed character order."""
+    if not text or not re.search(r"[\u0600-\u06FF]", text):
+        return text
+    parts = []
+    for word in text.split():
+        if re.search(r"[\u0600-\u06FF]", word):
+            parts.append(word[::-1])
+        else:
+            parts.append(word)
+    return " ".join(parts)
+
+def _merge_unique_lines(*groups) -> list:
+    seen = set()
+    merged = []
+    for group in groups:
+        for line in group or []:
+            key = (line or "").strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                merged.append(line.strip())
+    return merged
+
+def _extract_header_demographic_lines(image) -> list:
+    """OCR the patient-header band with Arabic + English models."""
+    # Fast mode: skip extra header crops (saves 2+ OCR passes; ~3–5 min on CPU).
+    if os.getenv("PADDLE_OCR_FAST", "1").strip().lower() in ("1", "true", "yes"):
+        return []
+    w, h = image.size
+    band = image.crop((int(w * 0.02), int(h * 0.10), int(w * 0.98), int(h * 0.26)))
+    lines_ar = _extract_text_with_paddleocr_lang(band, "ar")
+    lines_en = _extract_text_with_paddleocr_lang(band, "en")
+    return _merge_unique_lines(lines_ar, lines_en)
+
+def _is_patient_name_marker(line: str, prev_line: str = "") -> bool:
+    low = (line or "").strip().lower()
+    prev = (prev_line or "").strip().lower()
+    if "patient name" in low:
+        return True
+    if low in {"name:", "name"} and prev in {"patient", "patient name"}:
+        return True
+    if low == "patient" and prev == "":
+        return False
+    return False
+
+def _collect_name_after_field(lines, start_idx: int) -> str | None:
+    """Collect Arabic/Latin patient name lines until metadata."""
+    metadata = {
+        "collected", "registered", "authenticated", "reported",
+        "visit number", "age / sex", "age / sex:", "client name",
+    }
+    parts = []
+    for j in range(start_idx + 1, min(start_idx + 8, len(lines))):
+        candidate = lines[j].strip()
+        low = candidate.lower()
+        if not candidate:
+            continue
+        if low in metadata or low.startswith("01-") or re.match(r"^\d{1,2}[/-]\d{1,2}[/-]", candidate):
+            break
+        if re.match(r"^\d+\s*[Yy](?:ear|ears)?$", candidate):
+            break
+        if low.startswith("/") and ("male" in low or "female" in low):
+            break
+        if re.search(r"[\u0600-\u06FF]", candidate):
+            word_count = len(candidate.split())
+            # RTL word order fix only for typical 3-token line (e.g. ديش ىماش دمح)
+            rtl_fix = word_count == 3
+            normalized = _normalize_arabic_patient_name(
+                candidate,
+                reverse_word_order=rtl_fix,
+            )
+            parts.append(normalized)
+            continue
+        if validate_potential_name(candidate):
+            parts.append(clean_and_format_name(candidate))
+    if not parts:
+        return None
+    arabic_parts = [p for p in parts if re.search(r"[\u0600-\u06FF]", p)]
+    if arabic_parts:
+        full = _merge_arabic_name_lines(arabic_parts)
+        print(f"✅ Normalized Arabic patient name: '{full}'")
+        return full
+    return clean_and_format_name(" ".join(parts))
+
+
+def warmup_paddle_models() -> None:
+    """Load English OCR model once at server startup so first user scan is faster."""
+    if not PADDLEOCR_AVAILABLE:
+        return
+    try:
+        print("🔥 Warming up PaddleOCR (en)...")
+        _get_paddle_ocr("en")
+        print("✅ PaddleOCR warmup complete (model loaded)")
+    except Exception as e:
+        print(f"⚠️ PaddleOCR warmup failed (will retry on first request): {e}")
+
 
 def process_ocr_image(image_data: bytes):
     """Process image with OCR and extract lab test data"""
@@ -185,10 +307,11 @@ def process_ocr_image(image_data: bytes):
         # Extract text using available OCR method
         if PADDLEOCR_AVAILABLE:
             print("🔍 Using PaddleOCR for text extraction...")
-            lines = extract_text_with_paddleocr(image)
+            lines, demographic_lines = extract_text_with_paddleocr(image)
         else:
             print("🔍 Using fallback text extraction...")
             lines = extract_text_fallback(image)
+            demographic_lines = lines
         
         print(f"📝 Extracted {len(lines)} text lines")
         
@@ -196,7 +319,9 @@ def process_ocr_image(image_data: bytes):
         for i, line in enumerate(lines):
             print(f"Line {i+1}: '{line}'")
         
-        return assemble_lab_pipeline_result(lines, preprocess_result, source_label="image")
+        return assemble_lab_pipeline_result(
+            lines, preprocess_result, source_label="image", demographic_lines=demographic_lines
+        )
         
     except Exception as e:
         print(f"❌ Error processing image: {e}")
@@ -223,8 +348,9 @@ def preprocess_image(image):
             image = image.convert('RGB')
             processing_steps.append("Converted to RGB")
         
-        # Resize if too large
-        max_size = 2000
+        # Resize if too large (smaller = faster + less RAM; fast mode uses 1200 to avoid crashes)
+        fast = os.getenv("PADDLE_OCR_FAST", "1").strip().lower() in ("1", "true", "yes")
+        max_size = int(os.getenv("PADDLE_OCR_MAX_SIZE", "1200" if fast else "1600"))
         if max(image.size) > max_size:
             ratio = max_size / max(image.size)
             new_size = (int(image.size[0] * ratio), int(image.size[1] * ratio))
@@ -236,6 +362,16 @@ def preprocess_image(image):
         if image.size[0] > 1000 and image.size[1] > 1000:
             quality_score += 20
             processing_steps.append("High resolution image")
+
+        # Improve contrast/sharpness for scanned lab reports
+        try:
+            from PIL import ImageEnhance
+            image = ImageEnhance.Contrast(image).enhance(1.35)
+            image = ImageEnhance.Sharpness(image).enhance(1.2)
+            processing_steps.append("Contrast/sharpness enhanced")
+            quality_score += 5
+        except Exception:
+            pass
         
         return {
             "image": image,
@@ -251,22 +387,25 @@ def preprocess_image(image):
             "quality_score": 30
         }
 
-def extract_text_with_paddleocr(image):
-    """Extract text using PaddleOCR - ENHANCED VERSION for Arabic text"""
+_PADDLE_OCR_CACHE = {}
+
+
+def _get_paddle_ocr(lang: str):
+    if lang not in _PADDLE_OCR_CACHE:
+        _PADDLE_OCR_CACHE[lang] = PaddleOCR(
+            use_angle_cls=True,
+            lang=lang,
+            enable_mkldnn=False,
+        )
+    return _PADDLE_OCR_CACHE[lang]
+
+
+def _extract_text_with_paddleocr_lang(image, lang: str = "en"):
+    """Extract text using PaddleOCR for a specific language model."""
     try:
-        print("🔧 Initializing PaddleOCR with enhanced Arabic support...")
-        # Try to initialize with Arabic and English support with better settings
-        try:
-            ocr = PaddleOCR(
-                use_angle_cls=True, 
-                lang='ar',
-                enable_mkldnn=False
-            )
-            print("✅ PaddleOCR initialized with Arabic support")
-        except Exception as ar_error:
-            print(f"⚠️ Arabic OCR failed, trying English: {ar_error}")
-            ocr = PaddleOCR(use_angle_cls=True, lang='en', enable_mkldnn=False)
-            print("✅ PaddleOCR initialized with English support")
+        print(f"🔧 Initializing PaddleOCR lang={lang}...")
+        ocr = _get_paddle_ocr(lang)
+        print(f"✅ PaddleOCR ready ({lang})")
         
         print("🔍 Running OCR on image...")
         result = ocr.ocr(np.array(image))
@@ -388,9 +527,9 @@ def extract_text_with_paddleocr(image):
         if len(lines) == 0:
             print("🔧 No lines extracted, trying simple PaddleOCR call...")
             try:
-                # Try with a more basic OCR configuration
-                simple_ocr = PaddleOCR(use_angle_cls=False, lang='en', use_gpu=False)
-                simple_result = simple_ocr.ocr(np.array(image), cls=False)
+                # Reuse cached engine (newer PaddleOCR rejects use_gpu= kwarg)
+                simple_ocr = _get_paddle_ocr("en")
+                simple_result = simple_ocr.ocr(np.array(image))
                 
                 print(f"🔧 Simple OCR result: {type(simple_result)}")
                 
@@ -410,11 +549,49 @@ def extract_text_with_paddleocr(image):
         return lines
         
     except Exception as e:
-        print(f"❌ PaddleOCR error: {e}")
+        print(f"❌ PaddleOCR error ({lang}): {e}")
         print(f"❌ Error type: {type(e)}")
         import traceback
         traceback.print_exc()
         return []
+
+
+def extract_text_with_paddleocr(image):
+    """
+    Run OCR with English + Arabic models.
+    Returns (table_lines, demographic_lines) — table lines pick the best model;
+    demographic lines merge header-band Arabic OCR for patient name extraction.
+    """
+    from lab_table_parser import score_ocr_lines
+
+    if not PADDLEOCR_AVAILABLE:
+        return [], []
+
+    lines_by_lang = {}
+    candidates = []
+    fast = os.getenv("PADDLE_OCR_FAST", "1").strip().lower() in ("1", "true", "yes")
+    langs = ("en",) if fast else ("en", "ar")
+    for lang in langs:
+        lines = _extract_text_with_paddleocr_lang(image, lang)
+        lines_by_lang[lang] = lines
+        score = score_ocr_lines(lines)
+        candidates.append((score, lang, lines))
+        print(f"📊 OCR score lang={lang}: {score:.1f}, lines={len(lines)}")
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    best_score, best_lang, best_lines = candidates[0]
+    print(f"✅ Selected OCR language for tables: {best_lang} (score={best_score:.1f})")
+
+    header_lines = _extract_header_demographic_lines(image)
+    demographic_lines = _merge_unique_lines(
+        header_lines,
+        lines_by_lang.get("ar", [])[:45],
+        lines_by_lang.get("en", [])[:45],
+        best_lines[:45],
+    )
+    print(f"✅ Demographic OCR lines merged: {len(demographic_lines)}")
+    return best_lines, demographic_lines
+
 
 def extract_text_fallback(image):
     """Fallback text extraction when PaddleOCR is not available"""
@@ -472,6 +649,23 @@ def extract_patient_name(lines):
     
     # SPECIAL: Look specifically for Arabic patient names in the Name field
     print("🔍 SPECIAL: Looking for Arabic patient names in Name field...")
+    for i, line in enumerate(lines[:40]):
+        prev = lines[i - 1] if i > 0 else ""
+        if not _is_patient_name_marker(line, prev):
+            continue
+        print(f"🔍 Found Name field indicator at line {i+1}: '{line}'")
+        collected = _collect_name_after_field(lines, i)
+        if collected:
+            print(f"✅ Found patient name after Name field: '{collected}'")
+            return collected
+        # Split "Patient" / "Name:" on consecutive lines
+        if line.strip().lower() == "patient" and i + 1 < len(lines):
+            nxt = lines[i + 1].strip().lower()
+            if nxt in {"name:", "name"}:
+                collected = _collect_name_after_field(lines, i + 1)
+                if collected:
+                    print(f"✅ Found patient name after Patient/Name lines: '{collected}'")
+                    return collected
     name_field_found = False
     for i, line in enumerate(lines[:25]):
         line_lower = line.lower().strip()
@@ -494,8 +688,11 @@ def extract_patient_name(lines):
                 if (candidate.lower() in ["collection date", "reporting date", "print date", "reg.date", "reg. date",
                                         "referred by", "accession", "patient no", "sex", "age", 
                                         "branch", "manager", "verified", "prof", "dr.", "clinical",
-                                        "female", "male", "sample.coll.date", "report date", "category", ":btc"] or
-                    candidate.lower().startswith(("dr.", "prof.", "doctor", "branch", "manager", "verified", ":")) or
+                                        "female", "male", "sample.coll.date", "report date", "category", ":btc",
+                                        "collected", "registered", "authenticated", "reported", "visit number",
+                                        "age / sex:", "age / sex"] or
+                    re.match(r"^\d+\s*[Yy](?:ear|ears)?$", candidate.strip()) or
+                    candidate.lower().startswith(("dr.", "prof.", "doctor", "branch", "manager", "verified", ":", "/")) or
                     re.search(r'^\d{2}[/-]\d{2}[/-]\d{4}|\d{4}[/-]\d{2}[/-]\d{2}|^\d+[:-]\d+', candidate) or
                     candidate.startswith(':')):
                     print(f"🔍 Skipping non-patient field: '{candidate}'")
@@ -503,8 +700,11 @@ def extract_patient_name(lines):
                 
                 # Check if it contains Arabic characters (priority)
                 if re.search(r'[\u0600-\u06FF]', candidate):
-                    print(f"✅ Found Arabic patient name: '{candidate}'")
-                    fixed_name = fix_arabic_name_order(candidate)
+                    fixed_name = _normalize_arabic_patient_name(
+                        candidate,
+                        reverse_word_order=(len(candidate.split()) == 3),
+                    )
+                    print(f"✅ Found Arabic patient name: '{fixed_name}'")
                     return fixed_name
                 
                 # Also check if it's a reasonable English name
@@ -530,7 +730,10 @@ def extract_patient_name(lines):
                 not any(skip in candidate.lower() for skip in ["royal", "lab", "laboratory", "clinic", "hospital", "dr.", "prof", "doctor", "branch", "manager", "verified"])):
                 
                 print(f"✅ Using Arabic text as patient name: '{candidate}'")
-                fixed_name = fix_arabic_name_order(candidate)
+                fixed_name = _normalize_arabic_patient_name(
+                    candidate,
+                    reverse_word_order=(len(candidate.split()) == 3),
+                )
                 return fixed_name
     
     # Rest of the existing extraction logic...
@@ -592,15 +795,15 @@ def extract_patient_demographics(lines):
                 except ValueError:
                     current_idx = -1
                 if current_idx >= 0:
-                    for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
+                    for j in range(current_idx + 1, min(current_idx + 4, len(lines))):
                         next_line = lines[j].strip()
-                        age_match = re.search(r"^(\d+)\s*[Yy]?$", next_line)
+                        age_match = re.search(r"^(\d+)\s*[Yy](?:ear|ears)?$", next_line, re.I)
                         if age_match:
                             patient_info["age"] = age_match.group(1) + "Y"
                             print(f"✅ Extracted Age from next line: {patient_info['age']}")
                             break
 
-        if "sex" in line_lower or "gender" in line_lower or "جنس" in line:
+        if "sex" in line_lower or "gender" in line_lower or "جنس" in line or "age / sex" in line_lower:
             gender_match = re.search(
                 r"[Ss]ex[.:]?\s*([MFmf]|Male|Female|male|female)", line
             )
@@ -616,7 +819,7 @@ def extract_patient_demographics(lines):
                 except ValueError:
                     current_idx = -1
                 if current_idx >= 0:
-                    for j in range(current_idx + 1, min(current_idx + 3, len(lines))):
+                    for j in range(current_idx + 1, min(current_idx + 4, len(lines))):
                         next_line = lines[j].strip().lower()
                         if next_line in ["male", "female", "m", "f"]:
                             patient_info["gender"] = (
@@ -624,6 +827,16 @@ def extract_patient_demographics(lines):
                             )
                             print(
                                 f"✅ Extracted Gender from next line: {patient_info['gender']}"
+                            )
+                            break
+                        slash_gender = re.match(r"^/\s*(male|female|m|f)$", next_line)
+                        if slash_gender:
+                            g = slash_gender.group(1)
+                            patient_info["gender"] = (
+                                "Male" if g in ["male", "m"] else "Female"
+                            )
+                            print(
+                                f"✅ Extracted Gender from slash line: {patient_info['gender']}"
                             )
                             break
 
@@ -652,14 +865,34 @@ def extract_patient_demographics(lines):
             patient_info["id"] = line_clean
             print(f"✅ Found standalone patient ID: {patient_info['id']}")
 
+    if not patient_info["date"]:
+        for line in lines[:40]:
+            low = line.lower()
+            if any(k in low for k in ("reported", "registered", "collection", "report date")):
+                date_match = re.search(r"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", line)
+                if date_match:
+                    patient_info["date"] = date_match.group(1)
+                    print(f"✅ Extracted report date from metadata: {patient_info['date']}")
+                    break
+        if not patient_info["date"]:
+            from medical_structured import extract_dates_from_lines
+            dates = extract_dates_from_lines(lines)
+            if dates:
+                patient_info["date"] = dates[0]
+                print(f"✅ Extracted date from detected dates: {patient_info['date']}")
+
     return patient_info
 
 
-def assemble_lab_pipeline_result(lines, preprocess_result, source_label: str = "image"):
+def assemble_lab_pipeline_result(lines, preprocess_result, source_label: str = "image", demographic_lines=None):
     """Build the standard OCR response dict + ML structured payload."""
     from medical_structured import build_ml_ready_payload
 
-    patient_info = extract_patient_demographics(lines)
+    demo_lines = demographic_lines if demographic_lines is not None else lines
+    patient_info = extract_patient_demographics(demo_lines)
+    patient_name = patient_info["name"] or "Not Found"
+    if patient_name and re.search(r"[\u0600-\u06FF]", patient_name):
+        patient_name = _normalize_arabic_patient_name(patient_name)
     general_tests, differential_counts = parse_tables(lines)
     print(
         "❌ No general tests found."
@@ -672,7 +905,7 @@ def assemble_lab_pipeline_result(lines, preprocess_result, source_label: str = "
         else f"✅ Found {len(differential_counts)} differential counts"
     )
     out = {
-        "patient_name": patient_info["name"] or "Not Found",
+        "patient_name": patient_name,
         "patient_id": patient_info["id"],
         "patient_age": patient_info["age"],
         "patient_gender": patient_info["gender"],
@@ -763,10 +996,17 @@ def validate_potential_name(candidate: str) -> bool:
         "branch", "manager", "verified", "prof", "clinical",
         "female", "male", "20y", "21y", "22y", "23y", "24y", "25y",
         "result", "unit", "reference", "range", "category", ":btc",
-        "sample.coll.date", "report date"
+        "sample.coll.date", "report date", "collected", "registered",
+        "authenticated", "reported", "visit number"
     ]
     
     if any(exclude in candidate.lower() for exclude in excluded_terms):
+        return False
+    
+    if re.match(r"^\d+\s*[Yy](?:ear|ears)?$", candidate.strip()):
+        return False
+    
+    if re.match(r"^/\s*(male|female)$", candidate.strip(), re.I):
         return False
     
     # Check if it looks like a date or time
@@ -818,6 +1058,27 @@ def parse_tables(lines):
     
     differential_keywords = {"neutrophils", "lymphocytes", "monocytes", "eosinophils", "basophils", "stab", "segmented"}
     skip_headers = {"test name", "result", "unit", "reference interval", "normal range", "percent values", "absolute values", "complete blood picture", "haematology examination", "clinical chemistry report", "test", "result", "unit", "ref.range"}
+
+    # PRIMARY: unified analyte-table parser (template-agnostic)
+    from lab_table_parser import parse_analyte_table, CANONICAL_NAME_ALIASES
+
+    def _canonical_key(name: str) -> str:
+        key = name.lower().strip()
+        return CANONICAL_NAME_ALIASES.get(key, key)
+
+    unified_tests = parse_analyte_table(lines)
+    unified_names = set()
+    for t in unified_tests:
+        name_low = t["name"].lower().strip()
+        unified_names.add(name_low)
+        is_differential = any(keyword in name_low for keyword in differential_keywords)
+        if is_differential:
+            differential_counts.append(t)
+            print(f"  ✅ Unified differential: {t['name']} = {t.get('value')} {t.get('unit')}")
+        else:
+            general_tests.append(t)
+            print(f"  ✅ Unified test: {t['name']} = {t.get('value')} {t.get('unit')} (ref: {t.get('reference_range')})")
+    print(f"🔍 Unified analyte parser found {len(unified_tests)} tests")
     
     # Define known CBC test name PATTERNS for flexible matching (case insensitive)
     # These are partial matches - if any of these appear in the line, it's likely a CBC test
@@ -1518,8 +1779,13 @@ def parse_tables(lines):
         "reviewed by", "comments", "page", "dr.", "prof", "1of1", "report date"
     ]
     
+    # Single-line regex patterns (skip if unified parser already found enough rows)
+    run_legacy_single_line = len(unified_tests) < 4
+
     # First try standard single-line patterns
     for i, line in enumerate(lines):
+        if not run_legacy_single_line:
+            break
         line = line.strip()
         
         # Skip headers and empty lines
@@ -1618,9 +1884,13 @@ def parse_tables(lines):
     print("🔍 Trying CBC inline parsing...")
     inline_results = parse_cbc_inline(lines)
     
-    # SECOND: Try CBC separate-line parsing (most common format from PaddleOCR)
-    print("🔍 Trying CBC separate-line parsing...")
-    cbc_results = parse_cbc_separate_lines(lines)
+    # SECOND: Try CBC separate-line parsing (skip when unified parser already found enough)
+    if len(unified_tests) < 8:
+        print("🔍 Trying CBC separate-line parsing...")
+        cbc_results = parse_cbc_separate_lines(lines)
+    else:
+        print(f"🔍 Skipping CBC separate-line parsing ({len(unified_tests)} unified tests)")
+        cbc_results = []
     
     # THIRD: Try chemistry table parsing
     print("🔍 Trying chemistry table parsing...")
@@ -1646,8 +1916,35 @@ def parse_tables(lines):
     unique_general_tests = []
     unique_differential_counts = []
     
+    def _row_richness(row: dict) -> int:
+        score = 0
+        if row.get("value"):
+            score += 2
+        if row.get("unit"):
+            score += 1
+        if row.get("reference_range"):
+            score += 2
+        return score
+
+    # Prefer richer unified rows over legacy duplicates
+    merged_by_name = {}
     for test in general_tests:
-        test_key = test["name"].lower().strip()
+        key = _canonical_key(test["name"])
+        prev = merged_by_name.get(key)
+        if prev is None or _row_richness(test) >= _row_richness(prev):
+            merged_by_name[key] = test
+    general_tests = list(merged_by_name.values())
+
+    diff_merged = {}
+    for test in differential_counts:
+        key = _canonical_key(test["name"])
+        prev = diff_merged.get(key)
+        if prev is None or _row_richness(test) >= _row_richness(prev):
+            diff_merged[key] = test
+    differential_counts = list(diff_merged.values())
+
+    for test in general_tests:
+        test_key = _canonical_key(test["name"])
         if test_key not in seen_tests:
             seen_tests.add(test_key)
             unique_general_tests.append(test)
@@ -1655,7 +1952,7 @@ def parse_tables(lines):
             print(f"🔍 Removing duplicate test: {test['name']}")
     
     for test in differential_counts:
-        test_key = test["name"].lower().strip()
+        test_key = _canonical_key(test["name"])
         if test_key not in seen_tests:
             seen_tests.add(test_key)
             unique_differential_counts.append(test)

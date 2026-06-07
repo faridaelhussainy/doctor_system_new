@@ -424,6 +424,31 @@ def create_medical_extraction_stored(
     db.add(row)
 
     tests = structured.get("tests") if isinstance(structured, dict) else []
+    if not tests and isinstance(ocr_payload, dict):
+        for gt in ocr_payload.get("general_tests") or []:
+            if not isinstance(gt, dict):
+                continue
+            tests.append(
+                {
+                    "test_name": gt.get("name"),
+                    "value_text": gt.get("value"),
+                    "unit": gt.get("unit"),
+                    "reference_range_text": gt.get("reference_range"),
+                    "status_flag": gt.get("status"),
+                }
+            )
+        for gt in ocr_payload.get("differential_counts") or []:
+            if not isinstance(gt, dict):
+                continue
+            tests.append(
+                {
+                    "test_name": gt.get("name"),
+                    "value_text": gt.get("value"),
+                    "unit": gt.get("unit"),
+                    "reference_range_text": gt.get("reference_range"),
+                    "status_flag": gt.get("status"),
+                }
+            )
     for idx, t in enumerate(tests or []):
         if not isinstance(t, dict):
             continue

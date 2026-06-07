@@ -1020,9 +1020,10 @@ class AIService:
             action = "Review results with clinician"
             
         if not structured or lab_count == 0:
-            structured['Status'] = 'Scan Complete'
-            if not structured.get('Note') or 'LLM' not in str(structured.get('Note', '')):
-                structured['Note'] = 'No standard lab values detected'
+            if not external_structured:
+                structured['Status'] = 'Scan Complete'
+                if not structured.get('Note') or 'LLM' not in str(structured.get('Note', '')):
+                    structured['Note'] = 'No standard lab values detected'
 
         conf = "92%" if lab_count > 0 else "85%"
         if llm_used and lab_count > 0:

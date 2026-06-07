@@ -54,6 +54,47 @@ export interface LabReport {
   attachmentUrl?: string;
 }
 
+/** OCR-extracted lab report stored via POST /medical-reports/extract-and-store */
+export interface MedicalReportTestLine {
+  id: string;
+  extractionId: string;
+  lineIndex: number;
+  testName: string;
+  valueText?: string | null;
+  valueNumeric?: number | null;
+  unit?: string | null;
+  referenceRangeText?: string | null;
+  refLow?: number | null;
+  refHigh?: number | null;
+  statusFlag?: string | null;
+  sectionName?: string | null;
+}
+
+export interface MedicalReportExtraction {
+  id: string;
+  patientId?: string | null;
+  patientNameExtracted?: string | null;
+  patientMatchScore?: number | null;
+  sourceFilename?: string | null;
+  sourceMime?: string;
+  rawTextFull?: string | null;
+  structuredJson?: Record<string, unknown> | null;
+  ocrQualityScore?: number | null;
+  reportDate?: string | null;
+  facilityName?: string | null;
+  additionalNotes?: string | null;
+  extractionVersion?: string;
+  createdAt?: string | null;
+  test_lines: MedicalReportTestLine[];
+  /** Structured clinical JSON from MedGemma (model features) */
+  structured_features?: Record<string, unknown>;
+  prediabetes_risk?: Record<string, unknown>;
+  complications_risk?: Record<string, unknown>;
+  shap_explanation?: Record<string, unknown>;
+  progression_forecast?: Record<string, unknown>;
+  pipeline?: string[];
+}
+
 /** One numeric lab value at a point in time — for trend graphs */
 export interface LabValuePoint {
   patientId: string;

@@ -45,7 +45,11 @@ def evaluate(payload: Dict[str, Any]) -> Dict[str, Any]:
     with_numeric = sum(1 for t in tests if t.get("value_numeric") is not None)
 
     findings: List[str] = []
-    if not patient_name or patient_name in {"Not Found", "Patient Name Not Found", "Error"}:
+    invalid_names = {
+        "Not Found", "Patient Name Not Found", "Error",
+        "Collected", "Registered", "Authenticated", "Reported",
+    }
+    if not patient_name or patient_name in invalid_names:
         findings.append("Missing patient name")
     if not report_date and not dates:
         findings.append("Missing report/test date")
@@ -96,7 +100,8 @@ def main() -> int:
     mime = ext_to_mime(args.file)
     with open(args.file, "rb") as fh:
         files = {"file": (os.path.basename(args.file), fh, mime)}
-        resp = requests.post(args.url, files=files, timeout=300)
+        # First OCR request may load en+ar models on CPU and exceed 5 minutes.
+        resp = requests.post(args.url, files=files, timeout=900)
 
     if resp.status_code != 200:
         print(f"ERROR: OCR endpoint returned {resp.status_code}")

@@ -9,6 +9,8 @@ import logging
 from ai_service import AIService
 from paddle_ocr_service import PaddleOCRService
 from whisper_service import WhisperService, extract_consultation_report
+import pipeline_store
+import clinical_pipeline
 import datetime
 import uuid
 from seed_demo import seed_demo_if_empty
@@ -96,6 +98,32 @@ def health_check():
         )
     finally:
         db.close()
+
+
+@app.get("/health/ocr")
+def ocr_health_check():
+    """Check whether the Paddle OCR microservice (port 8001) is reachable."""
+    import requests
+    from paddle_ocr_service import PADDLE_OCR_BASE
+
+    try:
+        r = requests.get(f"{PADDLE_OCR_BASE}/health", timeout=5)
+        if r.status_code == 200:
+            return {"ok": True, "ocr": "connected", "base": PADDLE_OCR_BASE}
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "ocr": "error", "status": r.status_code},
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "ocr": "unavailable",
+                "detail": str(e),
+                "hint": "Start: cd project/paddle_ocr_backend && python -m uvicorn main:app --host 127.0.0.1 --port 8001",
+            },
+        )
 
 
 @app.get("/")
@@ -349,7 +377,7 @@ async def medical_reports_extract_and_store(
     body = await file.read()
     fn = file.filename or "upload"
     ct = file.content_type or "application/octet-stream"
-    ocr = PaddleOCRService.process_medical_document(body, filename=fn, content_type=ct)
+    ocr = PaddleOCRService.scan_image(body, filename=fn, content_type=ct)
     if not ocr:
         raise HTTPException(
             status_code=503,
@@ -411,72 +439,216 @@ def create_alert(alert: schemas.AlertCreate, db: Session = Depends(get_db)):
 def read_ai_notifications(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     return crud.get_ai_notifications(db, skip=skip, limit=limit)
 
-# OCR & AI Assistant Features
+# ---------------------------------------------------------------------------
+# Clinical pipeline (strict order): OCR → MedGemma (JSON) → Validate → Map → Models
+# MedGemma NEVER accepts raw user text/images — only ocr_id from POST /ocr.
+# Predict NEVER accepts OCR or raw input — only medgemma_id from POST /medgemma.
+# ---------------------------------------------------------------------------
+
+@app.post("/ocr", response_model=schemas.OcrExtractResponse)
+async def ocr_extract_only(file: UploadFile = File(...)):
+    """
+    Step 1: Upload image/PDF → Paddle OCR → return extracted text ONLY.
+    Use returned `ocr_id` for POST /medgemma (required).
+    """
+    try:
+        body = await file.read()
+        fn = file.filename or "upload"
+        ct = file.content_type or "application/octet-stream"
+        extracted, meta = clinical_pipeline.extract_text_from_file(body, fn, ct)
+        ocr_id = pipeline_store.create_ocr_record(extracted, meta)
+        return schemas.OcrExtractResponse(ocr_id=ocr_id, extracted_text=extracted)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        logger.error("OCR extract failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/medgemma", response_model=schemas.MedgemmaPipelineResponse)
+async def medgemma_from_ocr(body: schemas.MedgemmaPipelineRequest):
+    """
+    Step 2: Structured clinical JSON from OCR text ONLY (not free-text summary).
+    Request must contain `ocr_id` from POST /ocr — no direct text or files.
+    """
+    try:
+        out = clinical_pipeline.run_medgemma_step(body.ocr_id)
+        return schemas.MedgemmaPipelineResponse(**out)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        logger.error("MedGemma failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/predict", response_model=schemas.PredictPipelineResponse)
+async def predict_from_medgemma(body: schemas.PredictPipelineRequest):
+    """
+    Steps 3–8: Feature validation → mapping → prediabetes → complications → SHAP → progression.
+    Request must contain `medgemma_id` from POST /medgemma.
+    """
+    try:
+        out = clinical_pipeline.run_predict_step(body.medgemma_id)
+        return schemas.PredictPipelineResponse(**out)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error("Predict failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/pipeline/run", response_model=schemas.FullPipelineResponse)
+async def pipeline_run_sequential(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Run full diabetes pipeline sequentially on server.
+    OCR → MedGemma JSON → validate → map → models → SHAP → progression.
+    """
+    try:
+        body = await file.read()
+        fn = file.filename or "upload"
+        ct = file.content_type or "application/octet-stream"
+        result = clinical_pipeline.run_full_pipeline(body, fn, ct)
+
+        if patient_id:
+            if not crud.get_patient(db, patient_id):
+                raise HTTPException(status_code=404, detail="Patient not found")
+            ocr_payload = {
+                "ocr_lines": result["extracted_text"].split("\n"),
+                "patient_name": None,
+                "structured": {
+                    "tests": [],
+                    "clinical_features": result.get("structured_features"),
+                    "prediabetes_risk": result.get("prediabetes_risk"),
+                    "complications_risk": result.get("complications_risk"),
+                    "progression_forecast": result.get("progression_forecast"),
+                },
+            }
+            row = crud.create_medical_extraction_stored(
+                db, patient_id, 1.0, fn, ct, ocr_payload
+            )
+            result["saved_extraction_id"] = row.id
+
+        return schemas.FullPipelineResponse(**result)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error("Pipeline failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# Legacy AI Assistant scan (OCR + DeepSeek). Does NOT use MedGemma pipeline.
 @app.post("/ocr/scan")
-async def scan_document(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def scan_document(
+    file: UploadFile = File(...),
+    patient_id: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+):
     """Receives an image, performs OCR, and analyzes it with DeepSeek AI."""
     try:
         image_bytes = await file.read()
-        
-        # 1. Extract data with OCR backend (full response)
-        ocr_result = PaddleOCRService.get_ocr_data(image_bytes)
-        
+        filename = file.filename or "image.png"
+        content_type = file.content_type or "image/png"
+        if patient_id and not crud.get_patient(db, patient_id):
+            raise HTTPException(status_code=404, detail="Patient not found")
+
+        # 1. Single OCR call to Paddle (do not call Paddle twice via Tesseract fallback)
+        ocr_result = PaddleOCRService.scan_image(
+            image_bytes, filename=filename, content_type=content_type
+        )
+
         raw_text = ""
-        external_structured = {}
-        
+        external_structured: dict = {}
+
         if ocr_result:
             raw_text = "\n".join(ocr_result.get("ocr_lines", []))
+            external_structured = PaddleOCRService.build_external_structured(ocr_result)
+            logger.info(
+                "OCR external_structured rows: %s (general=%s diff=%s)",
+                len(external_structured),
+                len(ocr_result.get("general_tests") or []),
+                len(ocr_result.get("differential_counts") or []),
+            )
+        else:
+            logger.error("Paddle OCR returned no result (timeout or service down on port 8001)")
 
-            # IMPORTANT: pass only analyte rows to AIService.
-            # Do NOT pass document-level metadata keys (schema_version, patient, etc.)
-            # otherwise they get misinterpreted as lab tests.
-            structured_payload = ocr_result.get("structured", {})
-            if isinstance(structured_payload, dict):
-                tests = structured_payload.get("tests", [])
-                if isinstance(tests, list):
-                    for row in tests:
-                        if not isinstance(row, dict):
-                            continue
-                        name = row.get("test_name") or row.get("name")
-                        if name:
-                            external_structured[str(name)] = {
-                                "value": row.get("value_text", row.get("value", "-")),
-                                "unit": row.get("unit", "-"),
-                                "reference_range": row.get("reference_range_text", row.get("reference_range", "-")) or "-",
-                            }
+        # 2. Analyze — pass through Paddle rows when we already have a full lab table
+        if len(external_structured) >= 5:
+            structured: dict = {}
+            for k, v in external_structured.items():
+                if isinstance(v, dict):
+                    structured[k] = {
+                        "value": v.get("value"),
+                        "unit": v.get("unit") or "-",
+                        "reference_range": v.get("reference_range") or "-",
+                    }
+            if ocr_result:
+                pn = (ocr_result.get("patient_name") or "").strip()
+                if pn and pn not in ("Not Found", "Patient Name Not Found", "Error", "Collected"):
+                    structured["Patient Name"] = pn
+                if ocr_result.get("patient_age"):
+                    structured["Age"] = ocr_result["patient_age"]
+                if ocr_result.get("patient_gender"):
+                    structured["Gender"] = ocr_result["patient_gender"]
+            lab_n = len([k for k in structured if k not in ("Patient Name", "Age", "Gender")])
+            analysis = {
+                "structured": structured,
+                "risk": f"Analyzed {lab_n} lab parameters from OCR",
+                "level": "Low",
+                "action": "Review results with clinician",
+                "confidence": "92%",
+            }
+        else:
+            analysis = await AIService.analyze_medical_text(raw_text, external_structured)
+            if ocr_result and isinstance(analysis.get("structured"), dict):
+                pn = (ocr_result.get("patient_name") or "").strip()
+                if pn and pn not in ("Not Found", "Patient Name Not Found", "Error", "Collected"):
+                    analysis["structured"]["Patient Name"] = pn
 
-            # Merge with legacy general_tests shape if present
-            if "general_tests" in ocr_result:
-                for test in ocr_result["general_tests"]:
-                    name = test.get("name")
-                    if name:
-                        external_structured[name] = {
-                            "value": test.get("value"),
-                            "unit": test.get("unit"),
-                            "reference_range": test.get("reference_range", "-")
-                        }
-        
-        # Fallback to Tesseract ONLY if PaddleOCR was completely unavailable
-        if not raw_text:
-            raw_text = AIService.extract_text_from_image(image_bytes)
-            
-        # 2. Analyze with smarter logic, passing external structured data
-        analysis = await AIService.analyze_medical_text(raw_text, external_structured)
-        
+        if not analysis or not isinstance(analysis, dict):
+            analysis = {
+                "structured": {
+                    "Status": "Scan Failed",
+                    "Note": "OCR service timed out. Ensure Paddle OCR is running on port 8001 and wait for the first scan to finish (~2–5 min on CPU).",
+                },
+                "risk": "OCR unavailable",
+                "level": "Low",
+                "action": "Restart Paddle OCR on 8001, then retry",
+                "confidence": "0%",
+            }
+        elif not external_structured and isinstance(analysis.get("structured"), dict):
+            st = analysis["structured"]
+            if not any(
+                k not in ("Patient Name", "Age", "Gender", "Status", "Note", "patient_name", "patient_info")
+                for k in st
+            ):
+                st["Note"] = (
+                    "OCR timed out or Paddle on port 8001 is busy. "
+                    "Restart OCR server and retry once (first scan loads models)."
+                )
+                st["Status"] = "Scan Failed"
+
         # 3. Persistence: Save to database
         try:
-            structured_data = analysis.get("structured", {})
+            structured_data = analysis.get("structured") or {}
             if isinstance(structured_data, dict):
                 findings_str = ", ".join([f"{k}: {v}" for k, v in structured_data.items()])
             else:
                 findings_str = str(structured_data)
-                
+
+            ocr_patient = (ocr_result.get("patient_name") if ocr_result else None) or "Unknown Patient"
             notification_data = schemas.AiNotificationCreate(
                 id=f"notif-{uuid.uuid4().hex[:8]}",
                 patientName=(
                     structured_data.get("Patient Name")
-                    or ocr_result.get("patient_name")
-                    or "Unknown Patient"
+                    or ocr_patient
                 ),
                 patientId="P-9921",
                 findings=findings_str,
@@ -493,7 +665,20 @@ async def scan_document(file: UploadFile = File(...), db: Session = Depends(get_
         
         # 4. Add raw text to the response
         analysis["rawText"] = raw_text.split("\n") if isinstance(raw_text, str) else []
-        
+
+        # 5. Optional: persist OCR under a patient (same path as AI Assistant scan)
+        if patient_id and ocr_result and not ocr_result.get("error"):
+            try:
+                row = crud.create_medical_extraction_stored(
+                    db, patient_id, 1.0, filename, content_type, ocr_result
+                )
+                full = crud.get_medical_extraction_by_id(db, row.id)
+                analysis["savedExtraction"] = schemas.MedicalReportExtractionRead.model_validate(
+                    full
+                ).model_dump()
+            except Exception as store_err:
+                logger.warning(f"Failed to save medical extraction for patient {patient_id}: {store_err}")
+
         return analysis
     except Exception as e:
         import traceback

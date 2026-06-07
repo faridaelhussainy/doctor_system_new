@@ -13,7 +13,6 @@ import {
   LayoutDashboard,
   FileText,
   Calendar,
-  Bot,
   UserCircle,
   Settings,
   Search,
@@ -27,7 +26,6 @@ const tabs = [
   { path: "/patients", label: "Patients", Icon: FileText },
   { path: "/appointments", label: "Appointments", Icon: Calendar },
   { path: "/finance", label: "Finance", Icon: Wallet },
-  { path: "/ai-assistant", label: "AI Assistant", Icon: Bot },
   { path: "/profile", label: "Profile", Icon: UserCircle },
 ] as const;
 

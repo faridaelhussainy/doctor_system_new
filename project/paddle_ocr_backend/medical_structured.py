@@ -285,6 +285,10 @@ def _completeness_score(ocr_result: Dict[str, Any], tests: List[Dict[str, Any]])
         "Not Found",
         "Error",
         "Patient Name Not Found",
+        "Collected",
+        "Registered",
+        "Authenticated",
+        "Reported",
     ):
         pts += 1
     if ocr_result.get("test_date"):

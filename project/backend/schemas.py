@@ -1,5 +1,5 @@
-from pydantic import BaseModel, EmailStr, field_validator
-from typing import List, Optional
+from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
+from typing import Any, Dict, List, Optional
 from enum import Enum
 
 class PatientStatus(str, Enum):
@@ -378,3 +378,53 @@ class AiNotificationCreate(AiNotificationBase):
 class AiNotification(AiNotificationBase):
     class Config:
         from_attributes = True
+
+
+# --- Clinical pipeline: OCR → MedGemma → Predict (strict chain) ---
+
+class OcrExtractResponse(BaseModel):
+    """POST /ocr — extracted text only (+ ocr_id to chain next step)."""
+    ocr_id: str
+    extracted_text: str
+
+
+class MedgemmaPipelineRequest(BaseModel):
+    """POST /medgemma — ONLY ocr_id from POST /ocr. No raw text or images."""
+    model_config = ConfigDict(extra="forbid")
+    ocr_id: str
+
+
+class MedgemmaPipelineResponse(BaseModel):
+    medgemma_id: str
+    ocr_id: str
+    structured_features: Dict[str, Any]
+    extraction_mode: str = "structured_json"
+
+
+class PredictPipelineRequest(BaseModel):
+    """POST /predict — ONLY medgemma_id from POST /medgemma."""
+    model_config = ConfigDict(extra="forbid")
+    medgemma_id: str
+
+
+class PredictPipelineResponse(BaseModel):
+    medgemma_id: str
+    ocr_id: Optional[str] = None
+    inference: Dict[str, Any]
+
+
+class FullPipelineResponse(BaseModel):
+    """POST /pipeline/run — full diabetes inference chain."""
+    ocr_id: str
+    extracted_text: str
+    medgemma_id: str
+    structured_features: Dict[str, Any]
+    feature_validation: Optional[Dict[str, Any]] = None
+    mapped_features: Optional[Dict[str, Any]] = None
+    prediabetes_risk: Optional[Dict[str, Any]] = None
+    complications_risk: Optional[Dict[str, Any]] = None
+    shap_explanation: Optional[Dict[str, Any]] = None
+    progression_forecast: Optional[Dict[str, Any]] = None
+    inference_status: Optional[str] = None
+    pipeline: List[str]
+    saved_extraction_id: Optional[str] = None

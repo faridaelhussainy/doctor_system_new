@@ -4,8 +4,9 @@
     "version": "1.0.0",
     "scripts": {
       "start": "bunx rork start -p v3wkvy44yw4hk31q7un1z --tunnel",
-      "start-web": "npx expo start --web",
-      "start-web-clear": "npx expo start --web --clear",
+      "start-web": "node --max-old-space-size=8192 ./node_modules/expo/bin/cli start --web",
+      "start-web-clear": "node --max-old-space-size=8192 ./node_modules/expo/bin/cli start --web --clear",
+      "start-web-low-mem": "node --max-old-space-size=4096 ./node_modules/expo/bin/cli start --web",
       "start-web-dev": "DEBUG=expo* bunx rork start -p v3wkvy44yw4hk31q7un1z --web --tunnel",
       "lint": "expo lint"
     },

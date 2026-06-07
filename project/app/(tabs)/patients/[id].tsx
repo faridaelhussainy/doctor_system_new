@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View, TouchableOpacity, Modal, ScrollView, TextInput, Platform } from 'react-native';
+import { StyleSheet, Text, View, TouchableOpacity, Modal, ScrollView, TextInput, Platform, ActivityIndicator, Image, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, Stack } from 'expo-router';
 import { Audio } from 'expo-av';
@@ -20,7 +20,9 @@ import {
   Pause,
   Square,
   Save,
+  Upload,
 } from 'lucide-react-native';
+import * as ImagePicker from 'expo-image-picker';
 import { labValueHistory, reportTitleToMetrics } from '@/mocks/medical-data';
 import drugNames from '@/data/drug-names.json';
 import { useUser } from '@/contexts/user-context';
@@ -33,10 +35,71 @@ import type {
   ConsultationStructuredReport,
   ConsultationTranscriptionResult,
   ConsultationReportRecord,
+  MedicalReportExtraction,
 } from '@/types/medical';
 import { apiFetch } from '@/services/api';
+import {
+  listPatientMedicalReports,
+  uploadMedicalReportForPatient,
+} from '@/services/medical-report-service';
+import type { FullPipelineResult } from '@/services/clinical-pipeline-service';
 
-type ModalType = 'history' | 'meds' | 'reports' | 'visits' | 'prescription' | 'labTrend' | 'prescriptionHistory' | 'consultation' | 'consultationHistory' | null;
+const EMPTY_CONSULTATION_REPORT: ConsultationStructuredReport = {
+  chief_complaint: '',
+  symptoms: [],
+  duration: '',
+  medical_history: [],
+  medications: [],
+  doctor_notes: '',
+  impression: '',
+};
+
+type ModalType =
+  | 'history'
+  | 'meds'
+  | 'reports'
+  | 'visits'
+  | 'prescription'
+  | 'labTrend'
+  | 'prescriptionHistory'
+  | 'consultation'
+  | 'consultationHistory'
+  | 'uploadReport'
+  | 'ocrReportDetail'
+  | null;
+
+function ocrReportTitle(r: MedicalReportExtraction): string {
+  return r.facilityName || r.sourceFilename || 'Lab Report (OCR)';
+}
+
+function ocrReportDate(r: MedicalReportExtraction): string {
+  return r.createdAt || r.reportDate || new Date().toISOString();
+}
+
+function ocrReportStatus(r: MedicalReportExtraction): 'normal' | 'abnormal' | 'critical' {
+  const flags = (r.test_lines || []).map((t) => (t.statusFlag || '').toUpperCase());
+  if (flags.some((f) => f.includes('CRIT') || f === 'HH' || f === 'LL')) return 'critical';
+  if (flags.some((f) => f === 'H' || f === 'L' || f === 'HIGH' || f === 'LOW')) return 'abnormal';
+  const pred = r.prediabetes_risk as { risk_category?: string } | undefined;
+  if (pred?.risk_category === 'high') return 'critical';
+  if (pred?.risk_category === 'moderate') return 'abnormal';
+  return 'normal';
+}
+
+/** Restore pipeline fields saved inside structuredJson when loading history. */
+function enrichReportWithPipeline(r: MedicalReportExtraction): MedicalReportExtraction {
+  const sj = r.structuredJson as Record<string, unknown> | null | undefined;
+  const block = (sj?.structured ?? sj) as Record<string, unknown> | undefined;
+  if (!block) return r;
+  return {
+    ...r,
+    structured_features: (r.structured_features ?? block.clinical_features) as Record<string, unknown> | undefined,
+    prediabetes_risk: (r.prediabetes_risk ?? block.prediabetes_risk) as MedicalReportExtraction['prediabetes_risk'],
+    complications_risk: (r.complications_risk ?? block.complications_risk) as MedicalReportExtraction['complications_risk'],
+    shap_explanation: (r.shap_explanation ?? block.shap_explanation) as MedicalReportExtraction['shap_explanation'],
+    progression_forecast: (r.progression_forecast ?? block.progression_forecast) as MedicalReportExtraction['progression_forecast'],
+  };
+}
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -236,15 +299,8 @@ export default function PatientCockpitScreen() {
   const [consultationHistory, setConsultationHistory] = useState<ConsultationReportRecord[]>([]);
   const [consultationTranscript, setConsultationTranscript] = useState('');
   const [consultationKeywords, setConsultationKeywords] = useState<string[]>([]);
-  const [consultationReport, setConsultationReport] = useState<ConsultationStructuredReport>({
-    chief_complaint: '',
-    symptoms: [],
-    duration: '',
-    medical_history: [],
-    medications: [],
-    doctor_notes: '',
-    impression: '',
-  });
+  const [consultationReport, setConsultationReport] =
+    useState<ConsultationStructuredReport>(EMPTY_CONSULTATION_REPORT);
   const [addedMeds, setAddedMeds] = useState<string[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -276,6 +332,23 @@ export default function PatientCockpitScreen() {
   }, [pendingDosageFor]);
 
   const [expandedReportId, setExpandedReportId] = useState<string | null>(null);
+  const [medicalReports, setMedicalReports] = useState<MedicalReportExtraction[]>([]);
+  const [selectedOcrReport, setSelectedOcrReport] = useState<MedicalReportExtraction | null>(null);
+  const [uploadImageUri, setUploadImageUri] = useState<string | null>(null);
+  const [isUploadingOcr, setIsUploadingOcr] = useState(false);
+  const [lastPipelineResult, setLastPipelineResult] = useState<FullPipelineResult | null>(null);
+
+  const refreshMedicalReports = async (patientId: string) => {
+    try {
+      const rows = await listPatientMedicalReports(patientId);
+      setMedicalReports(
+        [...rows].sort((a, b) => ocrReportDate(b).localeCompare(ocrReportDate(a)))
+      );
+    } catch (e) {
+      console.error('Failed to load OCR medical reports:', e);
+      setMedicalReports([]);
+    }
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -287,8 +360,9 @@ export default function PatientCockpitScreen() {
       apiFetch<LabReport[]>(`/lab-reports/?patient_id=${encodeURIComponent(id)}`),
       apiFetch<Prescription[]>(`/patients/${encodeURIComponent(id)}/prescriptions`).catch(() => []),
       apiFetch<ConsultationReportRecord[]>(`/patients/${encodeURIComponent(id)}/consultation-reports`).catch(() => []),
+      listPatientMedicalReports(id).catch(() => [] as MedicalReportExtraction[]),
     ])
-      .then(([p, v, r, rx, consult]) => {
+      .then(([p, v, r, rx, consult, ocrRows]) => {
         if (!mounted) return;
         setPatient(p);
         // Most-recent-first feels best for this screen
@@ -296,6 +370,9 @@ export default function PatientCockpitScreen() {
         setPatientReports([...r].sort((a, b) => b.date.localeCompare(a.date)));
         setPrescriptionHistory(rx);
         setConsultationHistory(consult);
+        setMedicalReports(
+          [...ocrRows].map(enrichReportWithPipeline).sort((a, b) => ocrReportDate(b).localeCompare(ocrReportDate(a)))
+        );
       })
       .catch((e) => {
         console.error("Failed to load patient cockpit data:", e);
@@ -305,6 +382,7 @@ export default function PatientCockpitScreen() {
         setPatientReports([]);
         setPrescriptionHistory([]);
         setConsultationHistory([]);
+        setMedicalReports([]);
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -347,6 +425,93 @@ export default function PatientCockpitScreen() {
       default: return '#dc2626';
     }
   };
+
+  const pickLabReportImage = async (useCamera: boolean) => {
+    try {
+      let result;
+      if (useCamera) {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (!perm.granted) {
+          Alert.alert('Permission Required', 'Camera permission is needed to scan lab reports.');
+          return;
+        }
+        result = await ImagePicker.launchCameraAsync({
+          mediaTypes: ['images'],
+          quality: 0.85,
+        });
+      } else {
+        result = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ['images'],
+          quality: 0.85,
+        });
+      }
+      if (!result.canceled) {
+        setUploadImageUri(result.assets[0].uri);
+      }
+    } catch {
+      Alert.alert('Error', 'Could not pick image');
+    }
+  };
+
+  const handleUploadAndStoreReport = async () => {
+    if (!uploadImageUri || !id) return;
+    setIsUploadingOcr(true);
+    try {
+      const saved = enrichReportWithPipeline(await uploadMedicalReportForPatient(id, uploadImageUri));
+      setMedicalReports((prev) =>
+        [saved, ...prev.filter((r) => r.id !== saved.id)].sort((a, b) =>
+          ocrReportDate(b).localeCompare(ocrReportDate(a))
+        )
+      );
+      setLastPipelineResult({
+        ocr_id: '',
+        extracted_text: saved.rawTextFull || '',
+        medgemma_id: '',
+        structured_features: (saved.structured_features || {}) as Record<string, unknown>,
+        prediabetes_risk: saved.prediabetes_risk as Record<string, unknown>,
+        complications_risk: saved.complications_risk as Record<string, unknown>,
+        shap_explanation: saved.shap_explanation as Record<string, unknown>,
+        progression_forecast: saved.progression_forecast as Record<string, unknown>,
+        inference_status: 'ok',
+        pipeline: saved.pipeline || [
+          'ocr',
+          'medgemma_structured_json',
+          'feature_validation',
+          'feature_mapping',
+          'prediabetes_risk_model',
+          'complications_model',
+          'shap_explanation',
+          'risk_progression_forecast',
+        ],
+        saved_extraction_id: saved.id,
+      });
+      setUploadImageUri(null);
+      setActiveModal(null);
+      setSelectedOcrReport(saved);
+      setActiveModal('ocrReportDetail');
+      const pred = (saved as MedicalReportExtraction).prediabetes_risk as { risk_category?: string } | undefined;
+      const risk = pred?.risk_category;
+      Alert.alert(
+        'Report saved',
+        risk
+          ? `Pipeline complete. Prediabetes risk: ${risk}.`
+          : `OCR → MedGemma JSON → models complete. Saved to patient history.`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Upload failed';
+      Alert.alert('OCR failed', msg);
+    } finally {
+      setIsUploadingOcr(false);
+    }
+  };
+
+  const openOcrReport = (report: MedicalReportExtraction) => {
+    setSelectedOcrReport(enrichReportWithPipeline(report));
+    setActiveModal('ocrReportDetail');
+  };
+
+  const latestPipelineReport = medicalReports[0];
+  const latestPred = latestPipelineReport?.prediabetes_risk as { risk_category?: string; risk_probability?: number } | undefined;
 
   const currentMedsList = [...patient.currentMedications, ...addedMeds];
 
@@ -459,6 +624,25 @@ export default function PatientCockpitScreen() {
         }
       }
     }
+  };
+
+  const resetConsultationDraft = () => {
+    setConsultationTranscript('');
+    setConsultationKeywords([]);
+    setConsultationReport({ ...EMPTY_CONSULTATION_REPORT });
+    setAudioUri(null);
+    setLastTranscript('');
+    setVoiceError(null);
+    setIsTranscribing(false);
+    setIsSavingConsultation(false);
+    setIsRecording(false);
+    setIsPaused(false);
+    recordingRef.current = null;
+  };
+
+  const openConsultationModal = () => {
+    resetConsultationDraft();
+    setActiveModal('consultation');
   };
 
   const startVoiceRecording = async () => {
@@ -577,6 +761,7 @@ export default function PatientCockpitScreen() {
         }),
       });
       setConsultationHistory((prev) => [saved, ...prev]);
+      resetConsultationDraft();
       setActiveModal(null);
     } catch (e) {
       console.error(e);
@@ -819,7 +1004,7 @@ export default function PatientCockpitScreen() {
               )}
 
               <View style={styles.actionRow}>
-                <TouchableOpacity style={styles.primaryBtn} onPress={() => setActiveModal('consultation')}>
+                <TouchableOpacity style={styles.primaryBtn} onPress={openConsultationModal}>
                   <Plus size={16} color="#fff" />
                   <Text style={styles.primaryBtnText}>Start Consultation</Text>
                 </TouchableOpacity>
@@ -853,12 +1038,40 @@ export default function PatientCockpitScreen() {
             </View>
           </View>
 
-          {/* RIGHT — Vitals & Lab Reports */}
+          {/* RIGHT — Clinical AI + Lab Results (replaces separate AI Assistant page) */}
           <View style={styles.paneRight}>
-            <View style={styles.paneHeader}>
-              <Text style={styles.paneTitle}>Vitals & Lab Results</Text>
+            <View style={[styles.paneHeader, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}>
+              <Text style={styles.paneTitle}>Clinical AI & Labs</Text>
+              <TouchableOpacity
+                style={styles.uploadReportBtn}
+                onPress={() => {
+                  setUploadImageUri(null);
+                  setActiveModal('uploadReport');
+                }}
+              >
+                <Upload size={14} color="#fff" />
+                <Text style={styles.uploadReportBtnText}>Analyze report</Text>
+              </TouchableOpacity>
             </View>
             <View style={styles.paneBody}>
+              {(lastPipelineResult || latestPipelineReport) && (
+                <TouchableOpacity
+                  style={styles.pipelineSummaryCard}
+                  onPress={() => latestPipelineReport && openOcrReport(latestPipelineReport)}
+                >
+                  <Text style={styles.pipelineSummaryTitle}>Latest clinical AI run</Text>
+                  <Text style={styles.pipelineSummarySteps}>
+                    OCR → MedGemma JSON → Models → SHAP → Forecast
+                  </Text>
+                  {latestPred ? (
+                    <Text style={styles.pipelineSummaryRisk}>
+                      Prediabetes: {latestPred.risk_category} ({latestPred.risk_probability})
+                    </Text>
+                  ) : (
+                    <Text style={styles.pipelineSummaryRisk}>Tap to view structured features & risks</Text>
+                  )}
+                </TouchableOpacity>
+              )}
               {latestVisit && (
                 <>
                   <View style={styles.vitalsCompact}>
@@ -889,6 +1102,29 @@ export default function PatientCockpitScreen() {
               <View style={[styles.section, styles.sectionFill]}>
                 <Text style={styles.label}>Recent Reports</Text>
                 <View style={styles.reportList}>
+                  {medicalReports.slice(0, 5).map((report) => {
+                    const status = ocrReportStatus(report);
+                    return (
+                      <TouchableOpacity
+                        key={`ocr-${report.id}`}
+                        style={styles.reportRowCompact}
+                        onPress={() => openOcrReport(report)}
+                      >
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <FileText size={12} color="#2563eb" />
+                            <Text style={styles.reportName} numberOfLines={1}>{ocrReportTitle(report)}</Text>
+                          </View>
+                          <Text style={styles.reportDate}>
+                            {new Date(ocrReportDate(report)).toLocaleDateString()} · {report.test_lines?.length ?? 0} tests
+                          </Text>
+                        </View>
+                        <View style={[styles.statusBadgeSmall, { backgroundColor: getStatusColor(status) }]}>
+                          <Text style={styles.statusTextSmall}>{status}</Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
                   {patientReports.slice(0, 5).map((report) => {
                     const isExpanded = expandedReportId === report.id;
                     const reportMetrics = reportTitleToMetrics[report.title] || [];
@@ -972,6 +1208,34 @@ export default function PatientCockpitScreen() {
         </DetailModal>
 
         <DetailModal title="Reports" visible={activeModal === 'reports'} onClose={() => setActiveModal(null)}>
+          {medicalReports.length > 0 && (
+            <Text style={[styles.label, { marginBottom: 8 }]}>OCR lab reports</Text>
+          )}
+          {medicalReports.map((report) => (
+            <TouchableOpacity
+              key={`ocr-all-${report.id}`}
+              style={styles.modalCard}
+              onPress={() => openOcrReport(report)}
+              activeOpacity={0.7}
+            >
+              <View style={styles.modalCardHeader}>
+                <Text style={styles.modalMainText}>{ocrReportTitle(report)}</Text>
+                <View style={[styles.statusTag, { backgroundColor: getStatusColor(ocrReportStatus(report)) }]}>
+                  <Text style={styles.statusTagText}>{ocrReportStatus(report)}</Text>
+                </View>
+              </View>
+              <Text style={styles.modalDate}>
+                {new Date(ocrReportDate(report)).toLocaleDateString()} — {report.test_lines?.length ?? 0} tests (OCR)
+              </Text>
+              {report.patientNameExtracted ? (
+                <Text style={styles.modalNote}>Name on report: {report.patientNameExtracted}</Text>
+              ) : null}
+              <Text style={styles.labTrendHint}>Tap to view extracted values</Text>
+            </TouchableOpacity>
+          ))}
+          {patientReports.length > 0 && medicalReports.length > 0 && (
+            <Text style={[styles.label, { marginTop: 12, marginBottom: 8 }]}>Other reports</Text>
+          )}
           {patientReports.map((report) => (
             <TouchableOpacity
               key={report.id}
@@ -1024,11 +1288,153 @@ export default function PatientCockpitScreen() {
           })()}
         </DetailModal>
 
+        <DetailModal
+          title="Clinical AI pipeline — upload report"
+          visible={activeModal === 'uploadReport'}
+          onClose={() => {
+            if (!isUploadingOcr) {
+              setActiveModal(null);
+              setUploadImageUri(null);
+            }
+          }}
+        >
+          <Text style={styles.modalNote}>
+            Pipeline: OCR → MedGemma JSON → validate → map → prediabetes & complications models → SHAP → forecast.
+          </Text>
+          {uploadImageUri ? (
+            <Image source={{ uri: uploadImageUri }} style={styles.uploadPreview} resizeMode="contain" />
+          ) : null}
+          <View style={styles.uploadActionsRow}>
+            <TouchableOpacity
+              style={styles.secondaryBtnWide}
+              onPress={() => pickLabReportImage(false)}
+              disabled={isUploadingOcr}
+            >
+              <Text style={styles.secondaryBtnText}>Gallery</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.secondaryBtnWide}
+              onPress={() => pickLabReportImage(true)}
+              disabled={isUploadingOcr}
+            >
+              <Text style={styles.secondaryBtnText}>Camera</Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity
+            style={[styles.primaryBtn, { marginTop: 12, opacity: !uploadImageUri || isUploadingOcr ? 0.6 : 1 }]}
+            onPress={handleUploadAndStoreReport}
+            disabled={!uploadImageUri || isUploadingOcr}
+          >
+            {isUploadingOcr ? (
+              <>
+                <ActivityIndicator color="#fff" size="small" />
+                <Text style={styles.primaryBtnText}>Scanning & saving…</Text>
+              </>
+            ) : (
+              <>
+                <Upload size={16} color="#fff" />
+                <Text style={styles.primaryBtnText}>Run full pipeline & save</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        </DetailModal>
+
+        <DetailModal
+          title={selectedOcrReport ? ocrReportTitle(selectedOcrReport) : 'Lab report'}
+          visible={activeModal === 'ocrReportDetail'}
+          onClose={() => {
+            setActiveModal(null);
+            setSelectedOcrReport(null);
+          }}
+        >
+          {selectedOcrReport && (
+            <>
+              <View style={styles.modalCardHeader}>
+                <Text style={styles.modalDate}>{new Date(ocrReportDate(selectedOcrReport)).toLocaleString()}</Text>
+                <View style={[styles.statusTag, { backgroundColor: getStatusColor(ocrReportStatus(selectedOcrReport)) }]}>
+                  <Text style={styles.statusTagText}>{ocrReportStatus(selectedOcrReport)}</Text>
+                </View>
+              </View>
+              {selectedOcrReport.patientNameExtracted ? (
+                <Text style={styles.modalNote}>Patient on report: {selectedOcrReport.patientNameExtracted}</Text>
+              ) : null}
+              {selectedOcrReport.facilityName ? (
+                <Text style={styles.modalNote}>Facility: {selectedOcrReport.facilityName}</Text>
+              ) : null}
+              {selectedOcrReport.structured_features ? (
+                <>
+                  <Text style={[styles.label, { marginTop: 8 }]}>Structured features (MedGemma JSON)</Text>
+                  <Text style={styles.modalNote} numberOfLines={8}>
+                    {JSON.stringify(selectedOcrReport.structured_features, null, 2)}
+                  </Text>
+                </>
+              ) : null}
+              {selectedOcrReport.prediabetes_risk ? (
+                <>
+                  <Text style={[styles.label, { marginTop: 8 }]}>Prediabetes risk</Text>
+                  <Text style={styles.modalNote}>
+                    {(selectedOcrReport.prediabetes_risk as { risk_category?: string; risk_probability?: number }).risk_category}{' '}
+                    ({(selectedOcrReport.prediabetes_risk as { risk_probability?: number }).risk_probability})
+                  </Text>
+                </>
+              ) : null}
+              {selectedOcrReport.complications_risk ? (
+                <>
+                  <Text style={[styles.label, { marginTop: 8 }]}>Complications risk</Text>
+                  <Text style={styles.modalNote} numberOfLines={4}>
+                    {JSON.stringify(
+                      (selectedOcrReport.complications_risk as { complications?: unknown }).complications,
+                      null,
+                      2
+                    )}
+                  </Text>
+                </>
+              ) : null}
+              {selectedOcrReport.progression_forecast ? (
+                <>
+                  <Text style={[styles.label, { marginTop: 8 }]}>Progression forecast</Text>
+                  <Text style={styles.modalNote} numberOfLines={4}>
+                    {JSON.stringify(
+                      (selectedOcrReport.progression_forecast as { forecast?: unknown }).forecast,
+                      null,
+                      2
+                    )}
+                  </Text>
+                </>
+              ) : null}
+              <Text style={[styles.label, { marginTop: 8 }]}>Extracted tests</Text>
+              <View style={styles.ocrTable}>
+                <View style={[styles.ocrTableRow, styles.ocrTableHeader]}>
+                  <Text style={[styles.ocrCell, styles.ocrCellName, styles.ocrHeaderText]}>Test</Text>
+                  <Text style={[styles.ocrCell, styles.ocrHeaderText]}>Value</Text>
+                  <Text style={[styles.ocrCell, styles.ocrHeaderText]}>Ref</Text>
+                </View>
+                {(selectedOcrReport.test_lines || []).map((line) => (
+                  <View key={line.id} style={styles.ocrTableRow}>
+                    <Text style={[styles.ocrCell, styles.ocrCellName]} numberOfLines={2}>{line.testName}</Text>
+                    <Text style={styles.ocrCell}>
+                      {line.valueText ?? line.valueNumeric ?? '—'}
+                      {line.unit ? ` ${line.unit}` : ''}
+                    </Text>
+                    <Text style={styles.ocrCell} numberOfLines={2}>
+                      {line.referenceRangeText ?? (line.refLow != null && line.refHigh != null ? `${line.refLow}-${line.refHigh}` : '—')}
+                      {line.statusFlag ? ` (${line.statusFlag})` : ''}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+        </DetailModal>
+
         {/* Write Prescription Modal: Current Medications (drag/tap) + text area + dosage step + Print */}
         <DetailModal
           title="Start Consultation"
           visible={activeModal === 'consultation'}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            resetConsultationDraft();
+            setActiveModal(null);
+          }}
         >
           <Text style={styles.label}>Consultation Voice Recorder</Text>
           <View style={styles.voiceControls}>
@@ -1548,6 +1954,43 @@ const styles = StyleSheet.create({
   statusTextSmall: { fontSize: 9, fontWeight: '700', color: '#fff' },
   moreBtn: { marginTop: 8, alignItems: 'center' },
   moreBtnText: { fontSize: 12, color: '#64748b', fontWeight: '500' },
+  uploadReportBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#2563eb',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  uploadReportBtnText: { color: '#fff', fontSize: 11, fontWeight: '700' },
+  pipelineSummaryCard: {
+    marginBottom: 12,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+    backgroundColor: '#eff6ff',
+  },
+  pipelineSummaryTitle: { fontSize: 12, fontWeight: '700', color: '#1e40af', marginBottom: 4 },
+  pipelineSummarySteps: { fontSize: 10, color: '#64748b', marginBottom: 6 },
+  pipelineSummaryRisk: { fontSize: 12, fontWeight: '600', color: '#0f172a' },
+  uploadPreview: { width: '100%', height: 200, marginVertical: 12, borderRadius: 8, backgroundColor: '#f1f5f9' },
+  uploadActionsRow: { flexDirection: 'row', gap: 10, marginTop: 8 },
+  secondaryBtnWide: {
+    flex: 1,
+    backgroundColor: '#f1f5f9',
+    height: 40,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ocrTable: { marginTop: 8, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 8, overflow: 'hidden' },
+  ocrTableRow: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: '#f1f5f9', paddingVertical: 8, paddingHorizontal: 8 },
+  ocrTableHeader: { backgroundColor: '#f8fafc' },
+  ocrHeaderText: { fontWeight: '700', color: '#64748b', fontSize: 10 },
+  ocrCell: { flex: 1, fontSize: 11, color: '#334155' },
+  ocrCellName: { flex: 1.4 },
 
   // MODALS
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 40 },
